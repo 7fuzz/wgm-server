@@ -4,6 +4,25 @@ Web UI for managing the peers of one WireGuard hub (hub-and-spoke, roughly 20–
 
 It manages **peers only**. It does not create `wg0`, and it does not touch the firewall, NAT, DNS or TLS.
 
+## Groups, resources and enforcement
+
+Access is decided on the server, so changing someone's team never needs a new client config.
+
+- **Resource**: something that can be reached, e.g. `db-staging = 10.20.1.5 tcp/5432` (an IPv4 address or CIDR, optional protocol and ports).
+- **Group**: a team. It is granted a set of resources.
+- **Peer**: a member of any number of groups and gets the union of their resources. Moving a peer to another team is one edit; onboarding is choosing its groups.
+
+The manager owns one nftables table, `inet wgmgr`, and rebuilds it atomically from the database after every change (and checks it every 30 s). Traffic from peers is **default deny**: it is forwarded only if a rule of one of the peer's groups allows it. Packets from peers are matched against the current rules with no conntrack shortcut, so removing a peer from a group, deleting it, or disabling it also cuts connections that are already open. Deleting a peer also removes it from the WireGuard interface, so a leftover config file on a former user's laptop cannot connect at all.
+
+Client configs are static: every client routes the same **networks routed through the VPN** (Settings), for example the networks your servers live in. Keep that list broad and stable; the firewall decides who may actually reach what. Resources outside that list are flagged because clients would not send that traffic into the tunnel.
+
+Requirements and limits:
+
+- Reaching servers behind the hub needs `net.ipv4.ip_forward=1` on the hub. The manager never changes this itself; the Groups and Settings pages show whether forwarding is on, and whether the firewall rules are loaded. With forwarding off the rules are in place but peers cannot reach anything behind the hub.
+- Masquerade (NAT) is on by default so destinations see the hub's address and need no route back to the VPN subnet. It can be switched off in Settings if your network already routes the VPN subnet to the hub.
+- Groups control traffic *through* the hub. Services on the hub itself (SSH, this admin UI) are not filtered by groups and rely on their own authentication.
+- IPv4 only. Needs the `nft` binary (package `nftables`) and `CAP_NET_ADMIN`, which the systemd unit already grants.
+
 ## What it does
 
 - Adds, enables/disables, rotates and deletes peers, applying changes to the live interface via netlink without dropping other tunnels. The database is the source of truth and is re-applied on startup and every 30 s (so a `wg-quick down/up` does not lose peers).

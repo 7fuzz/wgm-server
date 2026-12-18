@@ -13,6 +13,12 @@ pub enum AllowedIpsError {
     Invalid(String),
 }
 
+impl AllowedIps {
+    pub fn nets(&self) -> &[IpNet] {
+        &self.0
+    }
+}
+
 impl FromStr for AllowedIps {
     type Err = AllowedIpsError;
 

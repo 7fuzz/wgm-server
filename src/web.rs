@@ -18,21 +18,33 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 
 use crate::{
+    access_store::{self, AccessError, Group},
     auth::{self, SESSION_COOKIE, SESSION_TTL, Sessions},
+    domain::access::{self, NewResource},
     domain::{
         key::{PublicKey, generate_keypair},
         peer::{KeyMode, Peer},
     },
+    firewall::{self, Firewall},
     render::{self, ClientConfig, ClientSettings, PRIVATE_KEY_PLACEHOLDER, Preset},
     store::{self, NewPeer, StoreError},
-    views::{self, ConfigView, PeerRow, SettingsView},
+    views::{self, ConfigView, GroupDetail, PeerAccess, PeerRow, ResourceForm, SettingsView},
     wg::{self, PeerStats, WireGuard},
 };
+
+#[derive(Default)]
+pub struct FirewallState {
+    last_hash: std::sync::Mutex<Option<u64>>,
+    error: std::sync::Mutex<Option<String>>,
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
     pub wg: Arc<dyn WireGuard>,
+    pub firewall: Arc<dyn Firewall>,
+    pub firewall_state: Arc<FirewallState>,
+    pub interface: Arc<str>,
     pub subnet: Ipv4Net,
     pub invite_base_url: Arc<str>,
     pub sessions: Arc<Sessions>,
@@ -40,7 +52,56 @@ pub struct AppState {
 
 impl AppState {
     pub async fn reconcile(&self) -> anyhow::Result<()> {
-        wg::reconcile(self.wg.clone(), store::desired_peers(&self.pool).await?).await
+        wg::reconcile(self.wg.clone(), store::desired_peers(&self.pool).await?).await?;
+        self.reconcile_firewall().await;
+        Ok(())
+    }
+
+    async fn reconcile_firewall(&self) {
+        let outcome = self.try_reconcile_firewall().await;
+        if let Err(error) = &outcome {
+            tracing::warn!("firewall: {error:#}");
+        }
+        *self.firewall_state.error.lock().unwrap() = outcome.err().map(|e| format!("{e:#}"));
+    }
+
+    async fn try_reconcile_firewall(&self) -> anyhow::Result<()> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let settings = store::load_settings(&self.pool).await?;
+        let nat = settings.get("nat").is_none_or(|v| v != "0");
+        let model =
+            access_store::firewall_model(&self.pool, &self.interface, self.subnet, nat).await?;
+        let ruleset = firewall::render(&model).map_err(anyhow::Error::msg)?;
+        let mut hasher = DefaultHasher::new();
+        ruleset.hash(&mut hasher);
+        let hash = hasher.finish();
+
+        let firewall = self.firewall.clone();
+        let loaded = {
+            let firewall = firewall.clone();
+            tokio::task::spawn_blocking(move || firewall.is_loaded()).await?
+        };
+        let unchanged = *self.firewall_state.last_hash.lock().unwrap() == Some(hash);
+        if loaded && unchanged {
+            return Ok(());
+        }
+        tokio::task::spawn_blocking(move || firewall.apply(&ruleset)).await??;
+        *self.firewall_state.last_hash.lock().unwrap() = Some(hash);
+        tracing::info!("firewall rules applied");
+        Ok(())
+    }
+
+    async fn firewall_status(&self) -> views::FirewallStatus {
+        let firewall = self.firewall.clone();
+        let loaded = tokio::task::spawn_blocking(move || firewall.is_loaded())
+            .await
+            .unwrap_or(false);
+        views::FirewallStatus {
+            loaded,
+            error: self.firewall_state.error.lock().unwrap().clone(),
+            forwarding: firewall::forwarding_enabled(),
+        }
     }
 
     async fn server_public_key(&self) -> Option<String> {
@@ -80,7 +141,15 @@ impl AppState {
             .public_key
             .as_ref()
             .and_then(|k| stats.get(&k.to_string()).cloned());
-        PeerRow { peer, stats }
+        let groups = access_store::group_names_by_peer(&self.pool)
+            .await
+            .map(|mut by_peer| by_peer.remove(&peer.id).unwrap_or_default())
+            .unwrap_or_default();
+        PeerRow {
+            peer,
+            stats,
+            groups,
+        }
     }
 }
 
@@ -170,6 +239,13 @@ pub fn admin_router(state: AppState, with_invites: bool) -> Router {
         .route("/peers/{id}/invite", post(new_invite))
         .route("/peers/{id}/rotate", post(rotate_key))
         .route("/peers/{id}/key", post(set_key))
+        .route("/peers/{id}/groups", post(set_peer_groups))
+        .route("/groups", get(groups_list).post(create_group))
+        .route("/groups/{id}", get(group_detail).post(save_group))
+        .route("/groups/{id}/delete", post(delete_group))
+        .route("/resources", get(resources_list).post(create_resource))
+        .route("/resources/{id}", get(resource_edit).post(save_resource))
+        .route("/resources/{id}/delete", post(delete_resource))
         .route("/settings", get(settings_form).post(save_settings))
         .route("/healthz", get(|| async { "ok" }));
     let router = if with_invites {
@@ -247,6 +323,7 @@ async fn logout(State(state): State<AppState>, headers: axum::http::HeaderMap) -
 async fn index(State(state): State<AppState>, _: Admin) -> HandlerResult {
     let peers = store::list_peers(&state.pool).await?;
     let stats = state.live_stats().await;
+    let mut groups = access_store::group_names_by_peer(&state.pool).await?;
     let rows: Vec<PeerRow> = peers
         .into_iter()
         .map(|peer| {
@@ -254,7 +331,12 @@ async fn index(State(state): State<AppState>, _: Admin) -> HandlerResult {
                 .public_key
                 .as_ref()
                 .and_then(|k| stats.get(&k.to_string()).cloned());
-            PeerRow { peer, stats }
+            let groups = groups.remove(&peer.id).unwrap_or_default();
+            PeerRow {
+                peer,
+                stats,
+                groups,
+            }
         })
         .collect();
     Ok(page(views::peers_page(&rows, None)))
@@ -271,10 +353,37 @@ pub struct NewPeerForm {
     pub custom: String,
     #[serde(default)]
     pub public_key: String,
+    #[serde(default)]
+    pub group: Vec<i64>,
 }
 
-async fn new_peer_form(_: Admin) -> HandlerResult {
-    Ok(page(views::new_peer_page(None, &NewPeerForm::default())))
+async fn all_groups(state: &AppState) -> Result<Vec<Group>, AppError> {
+    Ok(access_store::list_groups(&state.pool)
+        .await?
+        .into_iter()
+        .map(|summary| summary.group)
+        .collect())
+}
+
+fn known_ids(wanted: &[i64], existing: impl Iterator<Item = i64>) -> Vec<i64> {
+    let existing: Vec<i64> = existing.collect();
+    let mut ids: Vec<i64> = wanted
+        .iter()
+        .copied()
+        .filter(|id| existing.contains(id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+async fn new_peer_form(State(state): State<AppState>, _: Admin) -> HandlerResult {
+    let groups = all_groups(&state).await?;
+    Ok(page(views::new_peer_page(
+        None,
+        &NewPeerForm::default(),
+        &groups,
+    )))
 }
 
 fn valid_peer_name(name: &str) -> bool {
@@ -284,40 +393,50 @@ fn valid_peer_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-fn form_error(form: &NewPeerForm, message: &str) -> Response {
+fn form_error(form: &NewPeerForm, message: &str, groups: &[Group]) -> Response {
     page_with_status(
         StatusCode::BAD_REQUEST,
-        views::new_peer_page(Some(message), form),
+        views::new_peer_page(Some(message), form, groups),
     )
 }
 
 async fn create_peer(
     State(state): State<AppState>,
     _: Admin,
-    Form(mut form): Form<NewPeerForm>,
+    axum_extra::extract::Form(mut form): axum_extra::extract::Form<NewPeerForm>,
 ) -> HandlerResult {
+    let groups = all_groups(&state).await?;
     form.name = form.name.trim().to_string();
     if !valid_peer_name(&form.name) {
         return Ok(form_error(
             &form,
             "Name must be 1–32 characters: letters, digits, '-', '_' or '.'.",
+            &groups,
         ));
     }
-    let Some(preset) = Preset::from_form(&form.preset) else {
-        return Ok(form_error(&form, "Choose what the peer can reach."));
+    let Some(preset) = Preset::from_form(if form.preset.is_empty() {
+        "ssh"
+    } else {
+        &form.preset
+    }) else {
+        return Ok(form_error(
+            &form,
+            "Choose what the peer can reach.",
+            &groups,
+        ));
     };
     let allowed_ips = match preset.allowed_ips(state.subnet, &form.custom) {
         Ok(ips) => ips,
-        Err(e) => return Ok(form_error(&form, &format!("Custom networks: {e}"))),
+        Err(e) => return Ok(form_error(&form, &format!("Custom networks: {e}"), &groups)),
     };
     let Ok(key_mode) = form.mode.parse::<KeyMode>() else {
-        return Ok(form_error(&form, "Choose a key mode."));
+        return Ok(form_error(&form, "Choose a key mode.", &groups));
     };
 
     let supplied_key = match (key_mode, form.public_key.trim()) {
         (KeyMode::Client, key) if !key.is_empty() => match key.parse::<PublicKey>() {
             Ok(key) => Some(key),
-            Err(e) => return Ok(form_error(&form, &format!("Public key: {e}"))),
+            Err(e) => return Ok(form_error(&form, &format!("Public key: {e}"), &groups)),
         },
         _ => None,
     };
@@ -326,6 +445,7 @@ async fn create_peer(
         return Ok(form_error(
             &form,
             "Set the server endpoint in Settings before generating configs.",
+            &groups,
         ));
     }
 
@@ -340,10 +460,12 @@ async fn create_peer(
     let peer = match store::create_peer(&state.pool, state.subnet, new).await {
         Ok(peer) => peer,
         Err(e @ (StoreError::NameTaken | StoreError::KeyTaken | StoreError::SubnetFull)) => {
-            return Ok(form_error(&form, &e.to_string()));
+            return Ok(form_error(&form, &e.to_string(), &groups));
         }
         Err(e) => return Err(e.into()),
     };
+    let group_ids = known_ids(&form.group, groups.iter().map(|g| g.id));
+    access_store::set_peer_groups(&state.pool, peer.id, &group_ids).await?;
     state.reconcile().await?;
 
     if let (Some(keypair), Some((settings, server_key))) = (keypair, context) {
@@ -372,7 +494,7 @@ fn secret_config_response(
         private_key,
         address: peer.ip,
         server_public_key: server_key,
-        allowed_ips: &peer.allowed_ips,
+        allowed_ips: settings.allowed_ips_for(&peer.allowed_ips),
         settings,
     });
     let qr = render::qr_svg(&text);
@@ -402,12 +524,23 @@ async fn config_view(
                 private_key: PRIVATE_KEY_PLACEHOLDER,
                 address: peer.ip,
                 server_public_key: &server_key,
-                allowed_ips: &peer.allowed_ips,
+                allowed_ips: settings.allowed_ips_for(&peer.allowed_ips),
                 settings: &settings,
             });
             (Some(ConfigView { text }), false)
         }
         None => (None, true),
+    })
+}
+
+async fn peer_access(state: &AppState, peer: &Peer) -> Result<PeerAccess, AppError> {
+    let settings = store::load_settings(&state.pool).await?;
+    let served = ClientSettings::from_map(&settings).and_then(|s| s.served);
+    Ok(PeerAccess {
+        groups: all_groups(state).await?,
+        selected: access_store::peer_group_ids(&state.pool, peer.id).await?,
+        effective: access_store::effective_access(&state.pool, peer.id).await?,
+        client_routes: served.map_or_else(|| peer.allowed_ips.to_string(), |s| s.to_string()),
     })
 }
 
@@ -420,12 +553,14 @@ async fn peer_detail(
         return Ok(not_found());
     };
     let (config, needs_settings) = config_view(&state, &peer).await?;
+    let access = peer_access(&state, &peer).await?;
     let row = state.row(peer).await;
     Ok(page(views::peer_page(
         &row,
         config.as_ref(),
         needs_settings,
         None,
+        &access,
     )))
 }
 
@@ -520,10 +655,17 @@ async fn rotate_key(State(state): State<AppState>, _: Admin, Path(id): Path<i64>
 
 async fn peer_error(state: &AppState, peer: Peer, message: String) -> HandlerResult {
     let (config, needs_settings) = config_view(state, &peer).await?;
+    let access = peer_access(state, &peer).await?;
     let row = state.row(peer).await;
     Ok(page_with_status(
         StatusCode::BAD_REQUEST,
-        views::peer_page(&row, config.as_ref(), needs_settings, Some(&message)),
+        views::peer_page(
+            &row,
+            config.as_ref(),
+            needs_settings,
+            Some(&message),
+            &access,
+        ),
     ))
 }
 
@@ -558,23 +700,29 @@ async fn set_key(
     Ok(redirect(&format!("/peers/{id}")))
 }
 
-async fn settings_view_data(
+async fn settings_response(
     state: &AppState,
-) -> anyhow::Result<(HashMap<String, String>, Option<String>)> {
-    Ok((
-        store::load_settings(&state.pool).await?,
-        state.server_public_key().await,
+    values: &HashMap<String, String>,
+    status: StatusCode,
+    error: Option<&str>,
+    saved: bool,
+) -> HandlerResult {
+    let server_key = state.server_public_key().await;
+    let view = SettingsView {
+        values,
+        server_public_key: server_key.as_deref(),
+        subnet: state.subnet.to_string(),
+        firewall: state.firewall_status().await,
+    };
+    Ok(page_with_status(
+        status,
+        views::settings_page(&view, error, saved),
     ))
 }
 
 async fn settings_form(State(state): State<AppState>, _: Admin) -> HandlerResult {
-    let (values, server_key) = settings_view_data(&state).await?;
-    let view = SettingsView {
-        values: &values,
-        server_public_key: server_key.as_deref(),
-        subnet: state.subnet.to_string(),
-    };
-    Ok(page(views::settings_page(&view, None, false)))
+    let values = store::load_settings(&state.pool).await?;
+    settings_response(&state, &values, StatusCode::OK, None, false).await
 }
 
 #[derive(Deserialize)]
@@ -585,22 +733,34 @@ struct SettingsForm {
     #[serde(default)]
     mtu: String,
     keepalive: String,
+    #[serde(default)]
+    served_networks: String,
+    nat: Option<String>,
 }
 
-fn validate_settings(form: &SettingsForm) -> Result<(), &'static str> {
+fn validate_settings(form: &SettingsForm) -> Result<(), String> {
     let endpoint = form.endpoint.trim();
     let valid_endpoint = endpoint
         .rsplit_once(':')
         .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
     if !valid_endpoint {
-        return Err("Endpoint must look like host:port.");
+        return Err("Endpoint must look like host:port.".into());
     }
     let mtu = form.mtu.trim();
     if !mtu.is_empty() && !mtu.parse::<u16>().is_ok_and(|m| (576..=9000).contains(&m)) {
-        return Err("MTU must be a number between 576 and 9000.");
+        return Err("MTU must be a number between 576 and 9000.".into());
     }
     if form.keepalive.trim().parse::<u16>().is_err() {
-        return Err("Keepalive must be a number of seconds.");
+        return Err("Keepalive must be a number of seconds.".into());
+    }
+    let served = form.served_networks.trim();
+    if !served.is_empty() {
+        let parsed = served
+            .parse::<crate::domain::allowed_ips::AllowedIps>()
+            .map_err(|e| format!("Routed networks: {e}"))?;
+        if parsed.nets().iter().any(|n| n.prefix_len() == 0) {
+            return Err("Routed networks cannot include a default route (0.0.0.0/0).".into());
+        }
     }
     Ok(())
 }
@@ -610,23 +770,24 @@ async fn save_settings(
     _: Admin,
     Form(form): Form<SettingsForm>,
 ) -> HandlerResult {
+    let nat = if form.nat.is_some() { "1" } else { "0" };
     if let Err(message) = validate_settings(&form) {
         let values = HashMap::from([
             ("endpoint".to_string(), form.endpoint.clone()),
             ("dns".to_string(), form.dns.clone()),
             ("mtu".to_string(), form.mtu.clone()),
             ("keepalive".to_string(), form.keepalive.clone()),
+            ("served_networks".to_string(), form.served_networks.clone()),
+            ("nat".to_string(), nat.to_string()),
         ]);
-        let server_key = state.server_public_key().await;
-        let view = SettingsView {
-            values: &values,
-            server_public_key: server_key.as_deref(),
-            subnet: state.subnet.to_string(),
-        };
-        return Ok(page_with_status(
+        return settings_response(
+            &state,
+            &values,
             StatusCode::BAD_REQUEST,
-            views::settings_page(&view, Some(message), false),
-        ));
+            Some(&message),
+            false,
+        )
+        .await;
     }
     let optional = |value: &str| {
         Some(value.trim())
@@ -637,14 +798,333 @@ async fn save_settings(
     store::save_setting(&state.pool, "dns", optional(&form.dns).as_deref()).await?;
     store::save_setting(&state.pool, "mtu", optional(&form.mtu).as_deref()).await?;
     store::save_setting(&state.pool, "keepalive", Some(form.keepalive.trim())).await?;
+    store::save_setting(
+        &state.pool,
+        "served_networks",
+        optional(&form.served_networks).as_deref(),
+    )
+    .await?;
+    store::save_setting(&state.pool, "nat", Some(nat)).await?;
+    state.reconcile().await?;
 
-    let (values, server_key) = settings_view_data(&state).await?;
-    let view = SettingsView {
-        values: &values,
-        server_public_key: server_key.as_deref(),
-        subnet: state.subnet.to_string(),
+    let values = store::load_settings(&state.pool).await?;
+    settings_response(&state, &values, StatusCode::OK, None, true).await
+}
+
+#[derive(Deserialize, Default)]
+struct GroupsForm {
+    #[serde(default)]
+    group: Vec<i64>,
+}
+
+async fn set_peer_groups(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<i64>,
+    axum_extra::extract::Form(form): axum_extra::extract::Form<GroupsForm>,
+) -> HandlerResult {
+    if load_peer(&state, id).await?.is_none() {
+        return Ok(not_found());
+    }
+    let ids = known_ids(&form.group, all_groups(&state).await?.iter().map(|g| g.id));
+    access_store::set_peer_groups(&state.pool, id, &ids).await?;
+    state.reconcile().await?;
+    Ok(redirect(&format!("/peers/{id}")))
+}
+
+#[derive(Deserialize, Default)]
+struct ResourceData {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    destination: String,
+    #[serde(default)]
+    protocol: String,
+    #[serde(default)]
+    ports: String,
+}
+
+impl ResourceData {
+    fn form(&self) -> ResourceForm<'_> {
+        ResourceForm {
+            name: &self.name,
+            destination: &self.destination,
+            protocol: &self.protocol,
+            ports: &self.ports,
+        }
+    }
+}
+
+async fn served_networks(
+    state: &AppState,
+) -> Result<Option<crate::domain::allowed_ips::AllowedIps>, AppError> {
+    let settings = store::load_settings(&state.pool).await?;
+    Ok(ClientSettings::from_map(&settings).and_then(|s| s.served))
+}
+
+async fn resources_response(
+    state: &AppState,
+    status: StatusCode,
+    error: Option<&str>,
+    data: &ResourceData,
+) -> HandlerResult {
+    let resources = access_store::list_resources(&state.pool).await?;
+    let usage = access_store::resource_usage(&state.pool).await?;
+    let served = served_networks(state).await?;
+    Ok(page_with_status(
+        status,
+        views::resources_page(&resources, &usage, served.as_ref(), error, &data.form()),
+    ))
+}
+
+async fn resources_list(State(state): State<AppState>, _: Admin) -> HandlerResult {
+    resources_response(&state, StatusCode::OK, None, &ResourceData::default()).await
+}
+
+async fn create_resource(
+    State(state): State<AppState>,
+    _: Admin,
+    Form(data): Form<ResourceData>,
+) -> HandlerResult {
+    let new = match NewResource::parse(&data.name, &data.destination, &data.protocol, &data.ports) {
+        Ok(new) => new,
+        Err(message) => {
+            return resources_response(&state, StatusCode::BAD_REQUEST, Some(&message), &data)
+                .await;
+        }
     };
-    Ok(page(views::settings_page(&view, None, true)))
+    match access_store::create_resource(&state.pool, &new).await {
+        Ok(_) => Ok(redirect("/resources")),
+        Err(AccessError::NameTaken) => {
+            resources_response(
+                &state,
+                StatusCode::BAD_REQUEST,
+                Some("A resource with that name already exists."),
+                &data,
+            )
+            .await
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn resource_edit(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<i64>,
+) -> HandlerResult {
+    let Some(resource) = access_store::get_resource(&state.pool, id).await? else {
+        return Ok(not_found());
+    };
+    let data = ResourceData {
+        name: resource.name,
+        destination: resource.destination.to_string(),
+        protocol: resource.protocol.as_str().to_string(),
+        ports: resource.ports.map(|p| p.to_string()).unwrap_or_default(),
+    };
+    Ok(page(views::resource_edit_page(id, None, &data.form())))
+}
+
+async fn save_resource(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<i64>,
+    Form(data): Form<ResourceData>,
+) -> HandlerResult {
+    let retry = |message: &str| {
+        page_with_status(
+            StatusCode::BAD_REQUEST,
+            views::resource_edit_page(id, Some(message), &data.form()),
+        )
+    };
+    let new = match NewResource::parse(&data.name, &data.destination, &data.protocol, &data.ports) {
+        Ok(new) => new,
+        Err(message) => return Ok(retry(&message)),
+    };
+    match access_store::update_resource(&state.pool, id, &new).await {
+        Ok(()) => {}
+        Err(AccessError::NameTaken) => {
+            return Ok(retry("A resource with that name already exists."));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    state.reconcile().await?;
+    Ok(redirect("/resources"))
+}
+
+async fn delete_resource(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<i64>,
+) -> HandlerResult {
+    access_store::delete_resource(&state.pool, id).await?;
+    state.reconcile().await?;
+    Ok(redirect("/resources"))
+}
+
+async fn groups_response(
+    state: &AppState,
+    status: StatusCode,
+    error: Option<&str>,
+) -> HandlerResult {
+    let groups = access_store::list_groups(&state.pool).await?;
+    Ok(page_with_status(
+        status,
+        views::groups_page(&groups, &state.firewall_status().await, error),
+    ))
+}
+
+async fn groups_list(State(state): State<AppState>, _: Admin) -> HandlerResult {
+    groups_response(&state, StatusCode::OK, None).await
+}
+
+#[derive(Deserialize)]
+struct NewGroupForm {
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+
+async fn create_group(
+    State(state): State<AppState>,
+    _: Admin,
+    Form(form): Form<NewGroupForm>,
+) -> HandlerResult {
+    let name = form.name.trim();
+    if !access::valid_name(name) {
+        let message = format!("Name must be {}.", access::NAME_RULE);
+        return groups_response(&state, StatusCode::BAD_REQUEST, Some(&message)).await;
+    }
+    match access_store::create_group(&state.pool, name, form.description.trim()).await {
+        Ok(id) => Ok(redirect(&format!("/groups/{id}"))),
+        Err(AccessError::NameTaken) => {
+            groups_response(
+                &state,
+                StatusCode::BAD_REQUEST,
+                Some("A group with that name already exists."),
+            )
+            .await
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn group_response(
+    state: &AppState,
+    group: &Group,
+    status: StatusCode,
+    error: Option<&str>,
+    notice: Option<&str>,
+) -> HandlerResult {
+    let resources = access_store::list_resources(&state.pool).await?;
+    let selected_resources = access_store::group_resource_ids(&state.pool, group.id).await?;
+    let peers = store::list_peers(&state.pool).await?;
+    let members = access_store::group_member_ids(&state.pool, group.id).await?;
+    let detail = GroupDetail {
+        group,
+        resources: &resources,
+        selected_resources: &selected_resources,
+        peers: &peers,
+        members: &members,
+    };
+    Ok(page_with_status(
+        status,
+        views::group_page(&detail, error, notice),
+    ))
+}
+
+async fn group_detail(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<i64>,
+) -> HandlerResult {
+    let Some(group) = access_store::get_group(&state.pool, id).await? else {
+        return Ok(not_found());
+    };
+    group_response(&state, &group, StatusCode::OK, None, None).await
+}
+
+#[derive(Deserialize, Default)]
+struct GroupForm {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    resource: Vec<i64>,
+    #[serde(default)]
+    member: Vec<i64>,
+}
+
+async fn save_group(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<i64>,
+    axum_extra::extract::Form(form): axum_extra::extract::Form<GroupForm>,
+) -> HandlerResult {
+    let Some(mut group) = access_store::get_group(&state.pool, id).await? else {
+        return Ok(not_found());
+    };
+    let name = form.name.trim();
+    if !access::valid_name(name) {
+        let message = format!("Name must be {}.", access::NAME_RULE);
+        return group_response(
+            &state,
+            &group,
+            StatusCode::BAD_REQUEST,
+            Some(&message),
+            None,
+        )
+        .await;
+    }
+    match access_store::update_group(&state.pool, id, name, form.description.trim()).await {
+        Ok(()) => {}
+        Err(AccessError::NameTaken) => {
+            return group_response(
+                &state,
+                &group,
+                StatusCode::BAD_REQUEST,
+                Some("A group with that name already exists."),
+                None,
+            )
+            .await;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let resource_ids = known_ids(
+        &form.resource,
+        access_store::list_resources(&state.pool)
+            .await?
+            .iter()
+            .map(|r| r.id),
+    );
+    let member_ids = known_ids(
+        &form.member,
+        store::list_peers(&state.pool).await?.iter().map(|p| p.id),
+    );
+    access_store::set_group_resources(&state.pool, id, &resource_ids).await?;
+    access_store::set_group_members(&state.pool, id, &member_ids).await?;
+    state.reconcile().await?;
+
+    group.name = name.to_string();
+    group.description = form.description.trim().to_string();
+    group_response(
+        &state,
+        &group,
+        StatusCode::OK,
+        None,
+        Some("Saved. The server firewall is updated."),
+    )
+    .await
+}
+
+async fn delete_group(
+    State(state): State<AppState>,
+    _: Admin,
+    Path(id): Path<i64>,
+) -> HandlerResult {
+    access_store::delete_group(&state.pool, id).await?;
+    state.reconcile().await?;
+    Ok(redirect("/groups"))
 }
 
 async fn invite_form(State(state): State<AppState>, Path(token): Path<String>) -> HandlerResult {
@@ -704,7 +1184,7 @@ async fn invite_submit(
         private_key: PRIVATE_KEY_PLACEHOLDER,
         address: peer.ip,
         server_public_key: &server_key,
-        allowed_ips: &peer.allowed_ips,
+        allowed_ips: settings.allowed_ips_for(&peer.allowed_ips),
         settings: &settings,
     });
     Ok(page(views::invite_done_page(&text)))
@@ -726,6 +1206,7 @@ mod tests {
         _dir: tempfile::TempDir,
         state: AppState,
         wg: Arc<MockWireGuard>,
+        firewall: Arc<crate::firewall::mock::MockFirewall>,
         cookie: String,
     }
 
@@ -741,9 +1222,13 @@ mod tests {
             .await
             .unwrap();
             let wg = Arc::new(MockWireGuard::default());
+            let firewall = Arc::new(crate::firewall::mock::MockFirewall::default());
             let state = AppState {
                 pool,
                 wg: wg.clone(),
+                firewall: firewall.clone(),
+                firewall_state: Arc::default(),
+                interface: "wg0".into(),
                 subnet: "10.8.0.0/24".parse().unwrap(),
                 invite_base_url: "http://invite.test".into(),
                 sessions: Arc::default(),
@@ -752,6 +1237,7 @@ mod tests {
                 _dir: dir,
                 state,
                 wg,
+                firewall,
                 cookie: String::new(),
             };
             harness.cookie = harness.login().await;
@@ -812,6 +1298,58 @@ mod tests {
                 )
                 .await;
             assert_eq!(status, StatusCode::OK);
+        }
+
+        fn ruleset(&self) -> String {
+            self.firewall
+                .applied
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn new_key() -> String {
+            generate_keypair()
+                .public
+                .to_string()
+                .replace('+', "%2B")
+                .replace('/', "%2F")
+                .replace('=', "%3D")
+        }
+
+        async fn add_peer(&self, name: &str, groups: &[i64]) {
+            let groups: String = groups.iter().map(|g| format!("&group={g}")).collect();
+            let form = format!(
+                "name={name}&mode=client&custom=&public_key={}{groups}",
+                Self::new_key()
+            );
+            let (status, _, body) = self.admin_post("/peers", &form).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        }
+
+        async fn add_resource(&self, name: &str, destination: &str, protocol: &str, ports: &str) {
+            let form =
+                format!("name={name}&destination={destination}&protocol={protocol}&ports={ports}");
+            let (status, _, body) = self.admin_post("/resources", &form).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        }
+
+        async fn add_group(&self, name: &str) {
+            let (status, _, body) = self
+                .admin_post("/groups", &format!("name={name}&description="))
+                .await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        }
+
+        async fn get(&self, uri: &str) -> (StatusCode, String) {
+            let request = Request::get(uri)
+                .header(COOKIE, &self.cookie)
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, body) = self.send(request).await;
+            (status, body)
         }
 
         fn live_ips(&self) -> Vec<String> {
@@ -1001,5 +1539,200 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn groups_grant_access_and_every_change_reaches_the_firewall() {
+        let h = Harness::new().await;
+        h.configure_endpoint().await;
+        h.add_resource("db", "10.20.1.5", "tcp", "5432").await;
+        h.add_group("team-a").await;
+        let (status, _, _) = h
+            .admin_post("/groups/1", "name=team-a&description=&resource=1")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        h.add_peer("alice", &[1]).await;
+        h.add_peer("bob", &[]).await;
+        let rules = h.ruleset();
+        assert!(
+            rules.contains("ip saddr @g1 ip daddr 10.20.1.5/32 tcp dport { 5432 } accept"),
+            "{rules}"
+        );
+        assert!(
+            rules.contains("elements = { 10.8.0.2 }"),
+            "only alice is in the group: {rules}"
+        );
+
+        let (status, _, _) = h.admin_post("/peers/2/groups", "group=1").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(
+            h.ruleset().contains("elements = { 10.8.0.2, 10.8.0.3 }"),
+            "moving bob into the team is one edit"
+        );
+
+        let (status, _, _) = h.admin_post("/peers/1/delete", "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let rules = h.ruleset();
+        assert!(
+            rules.contains("elements = { 10.8.0.3 }"),
+            "a resigned peer is gone from the firewall: {rules}"
+        );
+        assert_eq!(
+            h.live_ips(),
+            ["10.8.0.3"],
+            "and from the WireGuard interface"
+        );
+
+        h.admin_post("/peers/2/disable", "").await;
+        assert!(
+            !h.ruleset().contains("set g1"),
+            "a disabled peer keeps no access"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_in_several_groups_gets_the_union() {
+        let h = Harness::new().await;
+        h.add_resource("db", "10.20.1.5", "tcp", "5432").await;
+        h.add_resource("cache", "10.20.1.6", "tcp", "6379").await;
+        h.add_group("backend").await;
+        h.add_group("data").await;
+        h.admin_post("/groups/1", "name=backend&description=&resource=1")
+            .await;
+        h.admin_post("/groups/2", "name=data&description=&resource=2")
+            .await;
+        h.add_peer("manager", &[1, 2]).await;
+
+        let rules = h.ruleset();
+        assert!(rules.contains("ip saddr @g1 ip daddr 10.20.1.5/32"));
+        assert!(rules.contains("ip saddr @g2 ip daddr 10.20.1.6/32"));
+        let (_, page) = h.get("/peers/1").await;
+        assert!(
+            page.contains("db") && page.contains("cache"),
+            "the peer page lists the effective access"
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_teams_never_changes_the_client_config() {
+        let h = Harness::new().await;
+        let (status, _, _) = h
+            .admin_post("/settings", "endpoint=vpn.test%3A51820&dns=&mtu=&keepalive=25&served_networks=10.11.0.0%2F22&nat=on")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        h.add_resource("db", "10.11.0.5", "tcp", "5432").await;
+        h.add_group("team-a").await;
+        h.add_peer("alice", &[]).await;
+
+        let (_, before) = h.get("/peers/1/config.conf").await;
+        assert!(before.contains("AllowedIPs = 10.11.0.0/22"), "{before}");
+        h.admin_post("/groups/1", "name=team-a&description=&resource=1&member=1")
+            .await;
+        h.admin_post("/peers/1/groups", "").await;
+        let (_, after) = h.get("/peers/1/config.conf").await;
+        assert_eq!(before, after);
+    }
+
+    #[tokio::test]
+    async fn nat_can_be_switched_off() {
+        let h = Harness::new().await;
+        h.configure_endpoint().await;
+        h.admin_post(
+            "/settings",
+            "endpoint=vpn.test%3A51820&dns=&mtu=&keepalive=25&served_networks=",
+        )
+        .await;
+        assert!(!h.ruleset().contains("masquerade"));
+        h.admin_post(
+            "/settings",
+            "endpoint=vpn.test%3A51820&dns=&mtu=&keepalive=25&served_networks=&nat=on",
+        )
+        .await;
+        assert!(h.ruleset().contains("masquerade"));
+    }
+
+    #[tokio::test]
+    async fn a_failing_firewall_is_reported_loudly() {
+        let h = Harness::new().await;
+        h.add_group("team-a").await;
+        *h.firewall.fail.lock().unwrap() = true;
+        h.add_resource("db", "10.20.1.5", "any", "").await;
+        h.admin_post("/groups/1", "name=team-a&description=&resource=1")
+            .await;
+        let (_, page) = h.get("/groups").await;
+        assert!(page.contains("access is NOT being enforced"), "{page}");
+
+        *h.firewall.fail.lock().unwrap() = false;
+        h.admin_post("/groups/1", "name=team-a&description=&resource=1")
+            .await;
+        let (_, page) = h.get("/groups").await;
+        assert!(!page.contains("access is NOT being enforced"));
+    }
+
+    #[tokio::test]
+    async fn resource_and_group_input_is_validated() {
+        let h = Harness::new().await;
+        for form in [
+            "name=bad+name&destination=10.0.0.1&protocol=any&ports=",
+            "name=x&destination=nope&protocol=any&ports=",
+            "name=x&destination=10.0.0.1&protocol=icmp&ports=80",
+            "name=x&destination=10.0.0.1&protocol=tcp&ports=99999",
+            "name=x&destination=fd00%3A%3A1&protocol=any&ports=",
+        ] {
+            let (status, _, _) = h.admin_post("/resources", form).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{form}");
+        }
+        h.add_resource("ok", "10.0.0.1", "any", "").await;
+        let (status, _, body) = h
+            .admin_post(
+                "/resources",
+                "name=ok&destination=10.0.0.2&protocol=any&ports=",
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("already exists"));
+
+        let (status, _, _) = h.admin_post("/groups", "name=bad+name&description=").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        h.add_group("team-a").await;
+        let (status, _, _) = h.admin_post("/groups", "name=team-a&description=").await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "duplicate group names are refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_group_ids_are_ignored_and_pages_require_a_session() {
+        let h = Harness::new().await;
+        h.add_peer("alice", &[999]).await;
+        let (_, page) = h.get("/peers/1").await;
+        assert!(page.contains("in no group"), "{page}");
+
+        for uri in ["/groups", "/resources", "/groups/1", "/resources/1"] {
+            let (status, headers, _) = h.send(Request::get(uri).body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{uri}");
+            assert_eq!(headers.get("location").unwrap(), "/login");
+        }
+        let (status, _, _) = h.send(h.post("/groups/1/delete", "", None)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_group_or_resource_removes_the_access_it_gave() {
+        let h = Harness::new().await;
+        h.add_resource("db", "10.20.1.5", "any", "").await;
+        h.add_group("team-a").await;
+        h.admin_post("/groups/1", "name=team-a&description=&resource=1")
+            .await;
+        h.add_peer("alice", &[1]).await;
+        assert!(h.ruleset().contains("ip daddr 10.20.1.5/32"));
+
+        h.admin_post("/resources/1/delete", "").await;
+        assert!(!h.ruleset().contains("10.20.1.5"), "{}", h.ruleset());
+        h.admin_post("/groups/1/delete", "").await;
+        assert!(!h.ruleset().contains("set g1"));
     }
 }

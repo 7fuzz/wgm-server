@@ -1,7 +1,9 @@
+mod access_store;
 mod auth;
 mod config;
 mod db;
 mod domain;
+mod firewall;
 mod render;
 mod store;
 mod views;
@@ -91,6 +93,9 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let state = AppState {
         pool,
         wg,
+        firewall: Arc::new(firewall::Nft),
+        firewall_state: Arc::default(),
+        interface: config.wireguard.interface.as_str().into(),
         subnet: config.wireguard.subnet,
         invite_base_url: config.server.invite_base_url().into(),
         sessions: Arc::default(),

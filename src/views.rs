@@ -3,7 +3,12 @@ use std::{collections::HashMap, time::Duration};
 use maud::{DOCTYPE, Html, html};
 
 use crate::{
-    domain::peer::{KeyMode, Peer, PeerStatus},
+    access_store::{Group, GroupSummary},
+    domain::{
+        access::Resource,
+        allowed_ips::AllowedIps,
+        peer::{KeyMode, Peer, PeerStatus},
+    },
     web::NewPeerForm,
     wg::PeerStats,
 };
@@ -35,11 +40,29 @@ code { font-family:ui-monospace,monospace; font-size:13px; word-break:break-all;
 dl { display:grid; grid-template-columns:max-content 1fr; gap:6px 16px; } dt { color:var(--muted); } dd { margin:0; }
 .qr svg { width:240px; height:240px; background:#fff; padding:8px; border-radius:6px; }
 .hint { color:var(--muted); font-size:13px; }
+fieldset.checks { border:1px solid var(--line); border-radius:6px; padding:10px 12px; display:grid; gap:6px; }
+fieldset.checks legend { font-weight:500; padding:0 6px; }
+label.check { display:flex; gap:8px; align-items:flex-start; font-weight:400; }
+label.check input { width:auto; margin-top:4px; }
 "#;
 
 pub struct PeerRow {
     pub peer: Peer,
     pub stats: Option<PeerStats>,
+    pub groups: Vec<String>,
+}
+
+pub struct FirewallStatus {
+    pub loaded: bool,
+    pub error: Option<String>,
+    pub forwarding: Option<bool>,
+}
+
+pub struct PeerAccess {
+    pub groups: Vec<Group>,
+    pub selected: Vec<i64>,
+    pub effective: Vec<(String, Resource)>,
+    pub client_routes: String,
 }
 
 pub fn layout(title: &str, signed_in: bool, body: Html) -> Html {
@@ -56,6 +79,8 @@ pub fn layout(title: &str, signed_in: bool, body: Html) -> Html {
                 @if signed_in {
                     nav {
                         a href="/" { strong { "wg-manager" } }
+                        a href="/groups" { "Groups" }
+                        a href="/resources" { "Resources" }
                         a href="/peers/new" { "Add peer" }
                         a href="/settings" { "Settings" }
                         span class="spacer" {}
@@ -161,13 +186,14 @@ pub fn peers_page(rows: &[PeerRow], notice: Option<&str>) -> Html {
                 p { "No peers yet. " a href="/peers/new" { "Add the first one." } }
             } @else {
                 div class="table-wrap" { table {
-                    thead { tr { th { "Name" } th { "IP" } th { "Status" } th { "Last handshake" } th { "Traffic" } } }
+                    thead { tr { th { "Name" } th { "IP" } th { "Groups" } th { "Status" } th { "Last handshake" } th { "Traffic" } } }
                     tbody {
                         @for row in rows {
                             @let (class, label) = status_label(&row.peer, row.stats.as_ref());
                             tr {
                                 td { a href=(format!("/peers/{}", row.peer.id)) { (row.peer.name) } }
                                 td { code { (row.peer.ip) } }
+                                td { @if row.groups.is_empty() { span class="hint" { "none" } } @else { (row.groups.join(", ")) } }
                                 td { span class=(format!("badge {class}")) { (label) } }
                                 td { (handshake_text(row.stats.as_ref())) }
                                 td { (traffic_text(row.stats.as_ref())) }
@@ -184,16 +210,11 @@ fn selected(current: &str, value: &str) -> bool {
     current == value
 }
 
-pub fn new_peer_page(error: Option<&str>, form: &NewPeerForm) -> Html {
+pub fn new_peer_page(error: Option<&str>, form: &NewPeerForm, groups: &[Group]) -> Html {
     let mode = if form.mode.is_empty() {
         "client"
     } else {
         &form.mode
-    };
-    let preset = if form.preset.is_empty() {
-        "ssh"
-    } else {
-        &form.preset
     };
     layout(
         "Add peer",
@@ -213,19 +234,224 @@ pub fn new_peer_page(error: Option<&str>, form: &NewPeerForm) -> Html {
                     input name="public_key" value=(form.public_key) placeholder="leave empty to create an invite link" autocomplete="off";
                     span class="hint" { "Only used in client mode. Without it the peer stays pending and you get an invite link." }
                 }
-                label { "What can this peer reach?"
-                    select name="preset" {
-                        option value="ssh" selected[selected(preset, "ssh")] { "Only the server (SSH and private services on it)" }
-                        option value="subnet" selected[selected(preset, "subnet")] { "The whole VPN subnet" }
-                        option value="full" selected[selected(preset, "full")] { "Everything (full tunnel)" }
-                        option value="custom" selected[selected(preset, "custom")] { "Custom networks" }
+                (group_checkboxes(groups, &form.group, "Groups", "What this peer may reach is decided by its groups. You can change them later without touching the client."))
+                button class="primary" { "Create peer" }
+            }
+        },
+    )
+}
+
+fn group_checkboxes(groups: &[Group], selected: &[i64], title: &str, hint: &str) -> Html {
+    html! {
+        fieldset class="checks" {
+            legend { (title) }
+            @if groups.is_empty() {
+                span class="hint" { "No groups yet. " a href="/groups" { "Create one" } " to grant access." }
+            }
+            @for group in groups {
+                label class="check" {
+                    input type="checkbox" name="group" value=(group.id) checked[selected.contains(&group.id)];
+                    span { strong { (group.name) } @if !group.description.is_empty() { " — " span class="hint" { (group.description) } } }
+                }
+            }
+            span class="hint" { (hint) }
+        }
+    }
+}
+
+fn describe_resource(resource: &Resource) -> String {
+    let mut text = resource.destination.to_string();
+    match (resource.protocol.as_str(), &resource.ports) {
+        ("any", _) => {}
+        (protocol, Some(ports)) => text.push_str(&format!("  {protocol}/{ports}")),
+        (protocol, None) => text.push_str(&format!("  {protocol}")),
+    }
+    text
+}
+
+pub fn status_panel(status: &FirewallStatus) -> Html {
+    html! {
+        @if let Some(error) = &status.error {
+            p class="error" { "Firewall rules could not be applied, so access is NOT being enforced: " (error) }
+        } @else if !status.loaded {
+            p class="notice" { "Firewall rules are not loaded yet." }
+        }
+        @if status.forwarding == Some(false) {
+            p class="notice" {
+                "IP forwarding is OFF on this server, so peers cannot reach anything behind it yet. Enable it with "
+                code { "sudo sysctl -w net.ipv4.ip_forward=1" }
+                " (and persist it in /etc/sysctl.d) when you are ready. The firewall rules above are already in place and default-deny."
+            }
+        }
+        @if status.error.is_none() && status.loaded {
+            p class="hint" { "Enforcement: active (default deny for traffic coming from VPN peers)." }
+        }
+    }
+}
+
+pub struct ResourceForm<'a> {
+    pub name: &'a str,
+    pub destination: &'a str,
+    pub protocol: &'a str,
+    pub ports: &'a str,
+}
+
+fn resource_fields(form: &ResourceForm) -> Html {
+    let protocol = if form.protocol.is_empty() {
+        "any"
+    } else {
+        form.protocol
+    };
+    html! {
+        label { "Name" input name="name" value=(form.name) required maxlength="48" placeholder="db-staging"; }
+        label { "Destination (IP or CIDR)" input name="destination" value=(form.destination) required placeholder="10.20.1.5 or 10.20.0.0/16"; }
+        label { "Protocol"
+            select name="protocol" {
+                @for p in ["any", "tcp", "udp", "icmp"] { option value=(p) selected[protocol == p] { (p) } }
+            }
+        }
+        label { "Ports (tcp/udp only, optional)" input name="ports" value=(form.ports) placeholder="22, 5432, 8000-8100";
+            span class="hint" { "Empty means every port." } }
+    }
+}
+
+pub fn resources_page(
+    resources: &[Resource],
+    usage: &std::collections::HashMap<i64, Vec<String>>,
+    served: Option<&AllowedIps>,
+    error: Option<&str>,
+    form: &ResourceForm,
+) -> Html {
+    let uncovered: Vec<&Resource> = served
+        .map(|served| {
+            resources
+                .iter()
+                .filter(|r| {
+                    !served
+                        .nets()
+                        .iter()
+                        .any(|n| n.contains(&ipnet::IpNet::V4(r.destination)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    layout(
+        "Resources",
+        true,
+        html! {
+            h1 { "Resources" }
+            p class="hint" { "A resource is something a group may reach: a server, or a network, optionally limited to a protocol and ports." }
+            @if served.is_none() {
+                p class="notice" { "Set “Networks routed through the VPN” in " a href="/settings" { "Settings" } ". Clients only send traffic to those networks into the tunnel." }
+            }
+            @if !uncovered.is_empty() {
+                p class="notice" { "Not inside the routed networks, so clients will not send this traffic into the tunnel: "
+                    @for r in &uncovered { code { (r.destination) } " " } }
+            }
+            @if resources.is_empty() { p { "No resources yet." } } @else {
+                div class="table-wrap" { table {
+                    thead { tr { th { "Name" } th { "Destination" } th { "Used by groups" } th {} } }
+                    tbody { @for r in resources { tr {
+                        td { a href=(format!("/resources/{}", r.id)) { (r.name) } }
+                        td { code { (describe_resource(r)) } }
+                        td { @match usage.get(&r.id) { Some(names) => (names.join(", ")), None => span class="hint" { "unused" } } }
+                        td { form method="post" action=(format!("/resources/{}/delete", r.id)) onsubmit="return confirm('Delete this resource? Groups lose this access.')" { button class="danger" { "Delete" } } }
+                    } } }
+                } }
+            }
+            h2 { "Add resource" }
+            @if let Some(error) = error { p class="error" { (error) } }
+            form class="stack" method="post" action="/resources" {
+                (resource_fields(form))
+                button class="primary" { "Add resource" }
+            }
+        },
+    )
+}
+
+pub fn resource_edit_page(id: i64, error: Option<&str>, form: &ResourceForm) -> Html {
+    layout(
+        "Edit resource",
+        true,
+        html! {
+            h1 { "Edit resource" }
+            @if let Some(error) = error { p class="error" { (error) } }
+            form class="stack" method="post" action=(format!("/resources/{id}")) {
+                (resource_fields(form))
+                div class="actions" { button class="primary" { "Save" } a class="button" href="/resources" { "Back" } }
+            }
+        },
+    )
+}
+
+pub fn groups_page(groups: &[GroupSummary], status: &FirewallStatus, error: Option<&str>) -> Html {
+    layout(
+        "Groups",
+        true,
+        html! {
+            h1 { "Groups" }
+            p class="hint" { "A group is a team. Its resources are what its members may reach. A peer can be in several groups and gets the union." }
+            (status_panel(status))
+            @if groups.is_empty() { p { "No groups yet." } } @else {
+                div class="table-wrap" { table {
+                    thead { tr { th { "Group" } th { "Members" } th { "Resources" } } }
+                    tbody { @for g in groups { tr {
+                        td { a href=(format!("/groups/{}", g.group.id)) { (g.group.name) } @if !g.group.description.is_empty() { " " span class="hint" { (g.group.description) } } }
+                        td { (g.members) } td { (g.resources) }
+                    } } }
+                } }
+            }
+            h2 { "Add group" }
+            @if let Some(error) = error { p class="error" { (error) } }
+            form class="stack" method="post" action="/groups" {
+                label { "Name" input name="name" required maxlength="48" placeholder="team-backend"; }
+                label { "Description (optional)" input name="description" maxlength="120"; }
+                button class="primary" { "Add group" }
+            }
+        },
+    )
+}
+
+pub struct GroupDetail<'a> {
+    pub group: &'a Group,
+    pub resources: &'a [Resource],
+    pub selected_resources: &'a [i64],
+    pub peers: &'a [Peer],
+    pub members: &'a [i64],
+}
+
+pub fn group_page(detail: &GroupDetail, error: Option<&str>, notice: Option<&str>) -> Html {
+    let group = detail.group;
+    layout(
+        &group.name,
+        true,
+        html! {
+            h1 { (group.name) }
+            @if let Some(notice) = notice { p class="notice" { (notice) } }
+            @if let Some(error) = error { p class="error" { (error) } }
+            form class="stack" method="post" action=(format!("/groups/{}", group.id)) {
+                label { "Name" input name="name" value=(group.name) required maxlength="48"; }
+                label { "Description" input name="description" value=(group.description) maxlength="120"; }
+                fieldset class="checks" {
+                    legend { "Resources this group may reach" }
+                    @if detail.resources.is_empty() { span class="hint" { "No resources yet. " a href="/resources" { "Add some." } } }
+                    @for r in detail.resources {
+                        label class="check" { input type="checkbox" name="resource" value=(r.id) checked[detail.selected_resources.contains(&r.id)];
+                            span { strong { (r.name) } " " code { (describe_resource(r)) } } }
                     }
                 }
-                label { "Custom networks"
-                    input name="custom" value=(form.custom) placeholder="10.8.0.0/24, 192.168.50.0/24";
-                    span class="hint" { "Comma-separated CIDRs. Only used with the custom option." }
+                fieldset class="checks" {
+                    legend { "Members" }
+                    @if detail.peers.is_empty() { span class="hint" { "No peers yet." } }
+                    @for p in detail.peers {
+                        label class="check" { input type="checkbox" name="member" value=(p.id) checked[detail.members.contains(&p.id)];
+                            span { strong { (p.name) } " " code { (p.ip) } } }
+                    }
                 }
-                button class="primary" { "Create peer" }
+                button class="primary" { "Save group" }
+            }
+            form method="post" action=(format!("/groups/{}/delete", group.id)) onsubmit="return confirm('Delete this group? Its members lose the access it gave.')" {
+                button class="danger" { "Delete group" }
             }
         },
     )
@@ -240,6 +466,7 @@ pub fn peer_page(
     config: Option<&ConfigView>,
     needs_settings: bool,
     notice: Option<&str>,
+    access: &PeerAccess,
 ) -> Html {
     let peer = &row.peer;
     let (class, label) = status_label(peer, row.stats.as_ref());
@@ -258,7 +485,7 @@ pub fn peer_page(
                 dt { "VPN address" } dd { code { (peer.ip) } }
                 dt { "Key mode" } dd { (match peer.key_mode { KeyMode::Client => "client-generated", KeyMode::Server => "server-generated" }) }
                 dt { "Public key" } dd { @if let Some(key) = &peer.public_key { code { (key) } } @else { "not set yet" } }
-                dt { "Routes through VPN" } dd { code { (peer.allowed_ips) } }
+                dt { "Client routes" } dd { code { (access.client_routes) } }
                 dt { "Last handshake" } dd { (handshake_text(row.stats.as_ref())) }
                 dt { "Traffic" } dd { (traffic_text(row.stats.as_ref())) }
                 dt { "Created" } dd { (peer.created_at.format("%Y-%m-%d %H:%M UTC")) }
@@ -276,6 +503,19 @@ pub fn peer_page(
                     form method="post" action=(format!("{base}/rotate")) { button { "Rotate key" } }
                 }
                 form method="post" action=(format!("{base}/delete")) onsubmit=(confirm_delete) { button class="danger" { "Delete" } }
+            }
+            h2 { "Groups and access" }
+            form class="stack" method="post" action=(format!("{base}/groups")) {
+                (group_checkboxes(&access.groups, &access.selected, "Member of", "Changing groups takes effect on the server immediately. The client config does not change."))
+                button { "Save groups" }
+            }
+            @if access.effective.is_empty() {
+                p class="notice" { "This peer is in no group with resources, so it can reach nothing beyond the VPN itself." }
+            } @else {
+                div class="table-wrap" { table {
+                    thead { tr { th { "Via group" } th { "Resource" } th { "Allowed" } } }
+                    tbody { @for (group, r) in &access.effective { tr { td { (group) } td { (r.name) } td { code { (describe_resource(r)) } } } } }
+                } }
             }
             @if peer.key_mode == KeyMode::Client {
                 h2 { "Set public key" }
@@ -328,6 +568,7 @@ pub struct SettingsView<'a> {
     pub values: &'a HashMap<String, String>,
     pub server_public_key: Option<&'a str>,
     pub subnet: String,
+    pub firewall: FirewallStatus,
 }
 
 pub fn settings_page(view: &SettingsView, error: Option<&str>, saved: bool) -> Html {
@@ -350,8 +591,14 @@ pub fn settings_page(view: &SettingsView, error: Option<&str>, saved: bool) -> H
                 label { "MTU (optional)" input name="mtu" value=(value("mtu")) placeholder="1420"; }
                 label { "Keepalive seconds" input name="keepalive" value=(if value("keepalive").is_empty() { "25" } else { value("keepalive") }) required;
                     span class="hint" { "0 disables it. 25 keeps NAT mappings alive." } }
+                label { "Networks routed through the VPN" input name="served_networks" value=(value("served_networks")) placeholder="10.11.0.0/22, 203.0.113.0/24";
+                    span class="hint" { "Sent to every client as the routes into the tunnel. Keep it stable: who may actually reach what is decided by groups on the server, so changing a team never needs a new client config." } }
+                label class="check" { input type="checkbox" name="nat" checked[value("nat") != "0"];
+                    span { "Masquerade (NAT) traffic from peers leaving this server, so destinations see this server's address" } }
                 button class="primary" { "Save" }
             }
+            h2 { "Access enforcement" }
+            (status_panel(&view.firewall))
         },
     )
 }

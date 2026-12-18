@@ -13,9 +13,14 @@ pub struct ClientSettings {
     pub dns: Option<String>,
     pub mtu: Option<u16>,
     pub keepalive: u16,
+    pub served: Option<AllowedIps>,
 }
 
 impl ClientSettings {
+    pub fn allowed_ips_for<'a>(&'a self, fallback: &'a AllowedIps) -> &'a AllowedIps {
+        self.served.as_ref().unwrap_or(fallback)
+    }
+
     pub fn from_map(map: &HashMap<String, String>) -> Option<Self> {
         let endpoint = map.get("endpoint").filter(|e| !e.is_empty())?.clone();
         Some(Self {
@@ -26,6 +31,10 @@ impl ClientSettings {
                 .get("keepalive")
                 .and_then(|k| k.parse().ok())
                 .unwrap_or(DEFAULT_KEEPALIVE),
+            served: map
+                .get("served_networks")
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| s.parse::<AllowedIps>().ok()),
         })
     }
 }
@@ -114,6 +123,7 @@ mod tests {
             dns: None,
             mtu: None,
             keepalive: 25,
+            served: None,
         }
     }
 
