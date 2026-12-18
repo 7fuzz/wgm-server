@@ -83,6 +83,18 @@ The hub always restricts a peer to its own `/32`. What a peer can *reach* is dec
 
 5. Open the UI, go to **Settings** and set the public endpoint (`host:port`), then add peers.
 
+## Deploying from git
+
+On the server, clone the repository once (a public repo needs no key; a private one needs a read-only deploy key) and use the deploy script from then on:
+
+```sh
+git clone https://github.com/<you>/<repo>.git ~/wg-manager
+~/wg-manager/deploy/deploy.sh --dry-run   # what would change
+~/wg-manager/deploy/deploy.sh             # pull, build, back up, install, restart, verify
+```
+
+The script fetches `origin/main` (and refuses a diverged history), builds with `--locked` while the old version keeps running, then stops the service, backs up the database and binary to `backup-<timestamp>` under the state directory, installs, starts, and waits for `/healthz`. If the new version is not healthy it puts the old binary and database back and exits non-zero. It records which commit is really installed, so running it again after a failure retries instead of claiming everything is up to date. The five newest backups are kept. Requires the Rust toolchain (`rustup`) for the user that runs it.
+
 ## Reaching the UI and invite links
 
 Keep the admin UI on localhost or the VPN address (`listen`) and reach it over the VPN or an SSH tunnel. It uses `HttpOnly`/`SameSite=Strict` cookies but is plain HTTP; put a TLS proxy in front if it leaves a trusted network.
