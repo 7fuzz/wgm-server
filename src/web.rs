@@ -26,13 +26,16 @@ use crate::{
     },
     domain::{
         key::{PublicKey, generate_keypair},
-        peer::{KeyMode, Peer},
+        peer::{KeyMode, Peer, valid_peer_name},
     },
     firewall::{self, Firewall},
     render::{self, ClientConfig, ClientSettings, PRIVATE_KEY_PLACEHOLDER, Preset},
     store::{self, NewPeer, StoreError},
     users::{self, User},
-    views::{self, ConfigView, GroupDetail, PeerAccess, PeerRow, ResourceForm, SettingsView},
+    views::{
+        self, BulkInvite, BulkSecret, ConfigView, GroupDetail, PeerAccess, PeerRow, ResourceForm,
+        SettingsView,
+    },
     wg::{self, PeerStats, WireGuard},
 };
 
@@ -339,6 +342,7 @@ pub fn admin_router(state: AppState, with_invites: bool) -> Router {
         .route("/", get(index))
         .route("/peers", post(create_peer))
         .route("/peers/new", get(new_peer_form))
+        .route("/peers/bulk", get(bulk_peers_form).post(bulk_create_peers))
         .route("/peers/{id}", get(peer_detail))
         .route("/peers/{id}/config.conf", get(download_config))
         .route("/peers/{id}/enable", post(enable_peer))
@@ -360,6 +364,7 @@ pub fn admin_router(state: AppState, with_invites: bool) -> Router {
         .route("/account/password", post(change_password))
         .route("/account/sessions/revoke", post(revoke_other_sessions))
         .route("/users", get(users_list).post(create_user))
+        .route("/users/bulk", post(bulk_create_users))
         .route("/users/{id}", get(user_detail))
         .route("/users/{id}/role", post(change_role))
         .route("/users/{id}/disable", post(disable_user))
@@ -584,6 +589,219 @@ fn check_details(
     parse_expiry(expires)
 }
 
+#[derive(Deserialize, Default)]
+pub struct BulkPeersForm {
+    #[serde(default)]
+    pub names: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub expires: String,
+    #[serde(default)]
+    pub group: Vec<i64>,
+}
+
+async fn bulk_peers_response(
+    state: &AppState,
+    status: StatusCode,
+    errors: &[String],
+    form: &BulkPeersForm,
+) -> HandlerResult {
+    let groups = all_groups(state).await?;
+    Ok(page_with_status(
+        status,
+        views::bulk_peers_page(errors, form, &groups),
+    ))
+}
+
+async fn bulk_peers_form(State(state): State<AppState>, _: Operator) -> HandlerResult {
+    bulk_peers_response(&state, StatusCode::OK, &[], &BulkPeersForm::default()).await
+}
+
+async fn bulk_reject(state: &AppState, form: &BulkPeersForm, errors: Vec<String>) -> HandlerResult {
+    bulk_peers_response(state, StatusCode::BAD_REQUEST, &errors, form).await
+}
+
+async fn bulk_create_peers(
+    State(state): State<AppState>,
+    Operator(user): Operator,
+    axum_extra::extract::Form(form): axum_extra::extract::Form<BulkPeersForm>,
+) -> HandlerResult {
+    use crate::{domain::peer::parse_bulk_peers, store::BulkPeer};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let key_mode = if form.mode == "server" {
+        KeyMode::Server
+    } else {
+        KeyMode::Client
+    };
+    let expiry = match check_details(form.notes.trim(), &form.expires) {
+        Ok(expiry) => expiry,
+        Err(message) => return bulk_reject(&state, &form, vec![message]).await,
+    };
+    let entries = match parse_bulk_peers(&form.names, key_mode == KeyMode::Client) {
+        Ok(entries) => entries,
+        Err(errors) => return bulk_reject(&state, &form, errors).await,
+    };
+    let context = state.client_context().await?;
+    if key_mode == KeyMode::Server && context.is_none() {
+        return bulk_reject(
+            &state,
+            &form,
+            vec!["Set the server endpoint in Settings before generating configs.".into()],
+        )
+        .await;
+    }
+
+    let existing = store::list_peers(&state.pool).await?;
+    let mut clashes = Vec::new();
+    for entry in &entries {
+        if existing.iter().any(|p| p.name == entry.name) {
+            clashes.push(format!(
+                "Line {}: a peer named '{}' already exists.",
+                entry.line, entry.name
+            ));
+        }
+        if let Some(key) = &entry.public_key
+            && existing.iter().any(|p| p.public_key.as_ref() == Some(key))
+        {
+            clashes.push(format!(
+                "Line {}: that public key already belongs to another peer.",
+                entry.line
+            ));
+        }
+    }
+    if !clashes.is_empty() {
+        return bulk_reject(&state, &form, clashes).await;
+    }
+
+    let allowed_ips = Preset::SshOnly
+        .allowed_ips(state.subnet, "")
+        .map_err(anyhow::Error::msg)?;
+    let groups = all_groups(&state).await?;
+    let group_ids = known_ids(&form.group, groups.iter().map(|g| g.id));
+
+    // Keep the secrets (private keys, invite tokens) next to each peer until the page is rendered.
+    let mut private_keys: Vec<Option<String>> = Vec::new();
+    let mut tokens: Vec<Option<String>> = Vec::new();
+    let mut batch = Vec::new();
+    for entry in &entries {
+        let (public_key, private_key) = if key_mode == KeyMode::Server {
+            let pair = generate_keypair();
+            (Some(pair.public), Some(pair.private))
+        } else {
+            (entry.public_key.clone(), None)
+        };
+        let invite = (public_key.is_none()).then(store::new_invite);
+        tokens.push(invite.as_ref().map(|i| i.token.clone()));
+        private_keys.push(private_key);
+        batch.push(BulkPeer {
+            peer: NewPeer {
+                name: entry.name.clone(),
+                allowed_ips: allowed_ips.clone(),
+                key_mode,
+                public_key,
+            },
+            invite,
+        });
+    }
+
+    let created = match store::create_peers(
+        &state.pool,
+        state.subnet,
+        batch,
+        form.notes.trim(),
+        expiry,
+        &group_ids,
+    )
+    .await
+    {
+        Ok(created) => created,
+        Err(e @ (StoreError::NameTaken | StoreError::KeyTaken | StoreError::SubnetFull)) => {
+            return bulk_reject(&state, &form, vec![format!("{e}. Nothing was created.")]).await;
+        }
+        Err(e) => return Err(e.into()),
+    };
+    state.reconcile().await?;
+    for peer in &created {
+        state
+            .audit(
+                &user,
+                "peer.create",
+                &peer.name,
+                &format!("{key_mode} key, {} group(s), bulk", group_ids.len()),
+            )
+            .await;
+    }
+    state
+        .audit(
+            &user,
+            "peer.bulk_create",
+            "",
+            &format!("{} peers", created.len()),
+        )
+        .await;
+
+    if let Some((settings, server_key)) = context.filter(|_| key_mode == KeyMode::Server) {
+        let mut secrets = Vec::new();
+        let mut files = Vec::new();
+        for (peer, private_key) in created.iter().zip(&private_keys) {
+            let text = render::client_config(&ClientConfig {
+                private_key: private_key.as_deref().unwrap_or_default(),
+                address: peer.ip,
+                server_public_key: &server_key,
+                allowed_ips: settings.allowed_ips_for(&peer.allowed_ips),
+                settings: &settings,
+            });
+            let png = render::qr_png(&text);
+            files.push((format!("{}.conf", peer.name), text.clone().into_bytes()));
+            if let Some(png) = &png {
+                files.push((format!("{}-qr.png", peer.name), png.clone()));
+            }
+            secrets.push(BulkSecret {
+                name: peer.name.clone(),
+                ip: peer.ip,
+                qr_svg: render::qr_svg(&text),
+                conf_href: format!(
+                    "data:text/plain;charset=utf-8,{}",
+                    render::percent_encode(&text)
+                ),
+                png_href: png.map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))),
+                config_text: text,
+            });
+        }
+        let zip_href = render::zip_files(&files)
+            .map(|zip| format!("data:application/zip;base64,{}", STANDARD.encode(zip)));
+        return Ok(page(views::bulk_peers_secret_page(
+            &secrets,
+            zip_href.as_deref(),
+        )));
+    }
+
+    let items: Vec<BulkInvite> = created
+        .iter()
+        .zip(&tokens)
+        .map(|(peer, token)| BulkInvite {
+            name: peer.name.clone(),
+            ip: peer.ip,
+            link: token
+                .as_ref()
+                .map(|t| format!("{}/invite/{t}", state.invite_base_url)),
+        })
+        .collect();
+    let csv: String = items
+        .iter()
+        .map(|i| format!("{},{},{}\n", i.name, i.ip, i.link.as_deref().unwrap_or("")))
+        .collect();
+    let csv_href = format!(
+        "data:text/csv;charset=utf-8,{}",
+        render::percent_encode(&format!("name,address,invite_link\n{csv}"))
+    );
+    Ok(page(views::bulk_peers_invites_page(&items, &csv_href)))
+}
+
 async fn new_peer_form(State(state): State<AppState>, _: Operator) -> HandlerResult {
     let groups = all_groups(&state).await?;
     Ok(page(views::new_peer_page(
@@ -591,13 +809,6 @@ async fn new_peer_form(State(state): State<AppState>, _: Operator) -> HandlerRes
         &NewPeerForm::default(),
         &groups,
     )))
-}
-
-fn valid_peer_name(name: &str) -> bool {
-    (1..=32).contains(&name.len())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn form_error(form: &NewPeerForm, message: &str, groups: &[Group]) -> Response {
@@ -1651,15 +1862,140 @@ async fn users_response(
     error: Option<&str>,
     form: &NewUserForm,
 ) -> HandlerResult {
+    users_response_with(state, me, status, error, form, &BulkInput::default(), &[]).await
+}
+
+#[derive(Deserialize, Default)]
+struct BulkInput {
+    #[serde(default)]
+    names: String,
+    #[serde(default)]
+    role: String,
+}
+
+async fn users_response_with(
+    state: &AppState,
+    me: &CurrentUser,
+    status: StatusCode,
+    error: Option<&str>,
+    form: &NewUserForm,
+    bulk: &BulkInput,
+    bulk_errors: &[String],
+) -> HandlerResult {
     let all = users::list_users(&state.pool).await?;
     let view = views::UserForm {
         username: &form.username,
         role: &form.role,
     };
+    let bulk_view = views::BulkView {
+        text: &bulk.names,
+        role: &bulk.role,
+        errors: bulk_errors,
+    };
     Ok(page_with_status(
         status,
-        views::users_page(&all, me.id, error, &view),
+        views::users_page(&all, me.id, error, &view, &bulk_view),
     ))
+}
+
+async fn bulk_create_users(
+    State(state): State<AppState>,
+    Admin(me): Admin,
+    Form(form): Form<BulkInput>,
+) -> HandlerResult {
+    let reject = |errors: Vec<String>| {
+        let state = state.clone();
+        let me = me.clone();
+        let input = BulkInput {
+            names: form.names.clone(),
+            role: form.role.clone(),
+        };
+        async move {
+            users_response_with(
+                &state,
+                &me,
+                StatusCode::BAD_REQUEST,
+                None,
+                &NewUserForm::default(),
+                &input,
+                &errors,
+            )
+            .await
+        }
+    };
+
+    let default_role = form.role.parse::<Role>().unwrap_or(Role::Viewer);
+    let entries = match user::parse_bulk(&form.names, default_role) {
+        Ok(entries) => entries,
+        Err(errors) => return reject(errors).await,
+    };
+    let existing: Vec<String> = users::list_users(&state.pool)
+        .await?
+        .into_iter()
+        .map(|u| u.username)
+        .collect();
+    let clashes: Vec<String> = entries
+        .iter()
+        .filter(|e| existing.contains(&e.username))
+        .map(|e| format!("Line {}: '{}' already exists.", e.line, e.username))
+        .collect();
+    if !clashes.is_empty() {
+        return reject(clashes).await;
+    }
+
+    let prepared = tokio::task::spawn_blocking(move || {
+        entries
+            .into_iter()
+            .map(|entry| {
+                let password = user::generate_password();
+                auth::hash_password(&password)
+                    .map(|hash| (entry.username, entry.role, password, hash))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()
+    })
+    .await??;
+    let rows: Vec<(String, String, Role)> = prepared
+        .iter()
+        .map(|(username, role, _, hash)| (username.clone(), hash.clone(), *role))
+        .collect();
+    match users::create_users(&state.pool, &rows).await {
+        Ok(()) => {}
+        Err(users::UserError::NameTaken) => {
+            return reject(vec![
+                "One of those usernames was taken a moment ago; nothing was created.".into(),
+            ])
+            .await;
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    let created: Vec<(String, Role, String)> = prepared
+        .into_iter()
+        .map(|(username, role, password, _)| (username, role, password))
+        .collect();
+    for (username, role, _) in &created {
+        state
+            .audit(&me, "user.create", username, &format!("{role}, bulk"))
+            .await;
+    }
+    state
+        .audit(
+            &me,
+            "user.bulk_create",
+            "",
+            &format!("{} users", created.len()),
+        )
+        .await;
+
+    let csv: String = created
+        .iter()
+        .map(|(u, r, p)| format!("{u},{r},{p}\n"))
+        .collect();
+    let csv_href = format!(
+        "data:text/csv;charset=utf-8,{}",
+        render::percent_encode(&format!("username,role,password\n{csv}"))
+    );
+    Ok(page(views::bulk_credentials_page(&created, &csv_href)))
 }
 
 async fn users_list(State(state): State<AppState>, Admin(me): Admin) -> HandlerResult {
@@ -2204,13 +2540,16 @@ mod tests {
         }
 
         fn live_ips(&self) -> Vec<String> {
-            self.wg
+            let mut ips: Vec<String> = self
+                .wg
                 .peers
                 .lock()
                 .unwrap()
                 .values()
                 .map(ToString::to_string)
-                .collect()
+                .collect();
+            ips.sort();
+            ips
         }
     }
 
@@ -3284,5 +3623,374 @@ mod tests {
                 "{uri} shows the text escaped"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn several_users_can_be_created_at_once() {
+        let h = Harness::new().await;
+        let names = "# new hires\nAlice\nbob,viewer\ncarol;admin";
+        let (status, _, body) = h
+            .admin_post(
+                "/users/bulk",
+                &format!("role=operator&names={}", render::percent_encode(names)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("3 users created") && body.contains("shown only now"));
+
+        let created = users::list_users(&h.state.pool).await.unwrap();
+        let roles: Vec<_> = created
+            .iter()
+            .filter(|u| u.username != "admin")
+            .map(|u| (u.username.as_str(), u.role))
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                ("alice", Role::Operator),
+                ("bob", Role::Viewer),
+                ("carol", Role::Admin)
+            ]
+        );
+        assert!(
+            created
+                .iter()
+                .filter(|u| u.username != "admin")
+                .all(|u| u.must_change_password)
+        );
+
+        let csv_link = body
+            .split("href=\"data:text/csv;charset=utf-8,")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .expect("csv link");
+        assert!(
+            csv_link.starts_with("username%2Crole%2Cpassword%0A"),
+            "{csv_link}"
+        );
+        assert!(body.contains("download=\"new-users.csv\""));
+
+        // The shown passwords are the real ones: each user can sign in with theirs and must then change it.
+        for (name, role) in [("alice", "operator"), ("bob", "viewer"), ("carol", "admin")] {
+            let marker = format!("<td>{name}</td><td>{role}</td><td><code>");
+            let password = body
+                .split(&marker)
+                .nth(1)
+                .and_then(|r| r.split("</code>").next())
+                .expect("password");
+            let cookie = h.login_as(name, password).await;
+            let (status, headers, _) = h
+                .send(
+                    Request::get("/")
+                        .header(COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(
+                (status, headers.get("location").unwrap().to_str().unwrap()),
+                (StatusCode::SEE_OTHER, "/account")
+            );
+        }
+        let (_, log) = h.get("/audit").await;
+        assert!(
+            log.contains("user.bulk_create")
+                && log.contains("3 users")
+                && log.contains("operator, bulk")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_line_creates_nobody_and_keeps_what_was_typed() {
+        let h = Harness::new().await;
+        let names = "alice\nx\nbob,root\nalice";
+        let (status, _, body) = h
+            .admin_post(
+                "/users/bulk",
+                &format!("role=viewer&names={}", render::percent_encode(names)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        for expected in [
+            "Nothing was created",
+            "Line 2",
+            "Line 3",
+            "not a role",
+            "already listed on line 1",
+        ] {
+            assert!(body.contains(expected), "missing {expected}");
+        }
+        assert!(
+            body.contains("bob,root"),
+            "the text stays in the box so it can be fixed"
+        );
+        assert_eq!(
+            users::count_users(&h.state.pool).await.unwrap(),
+            1,
+            "only the admin exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_usernames_block_the_whole_batch() {
+        let h = Harness::new().await;
+        h.add_user("bob", Role::Viewer).await;
+        let (status, _, body) = h
+            .admin_post(
+                "/users/bulk",
+                &format!("role=viewer&names={}", render::percent_encode("fresh\nBOB")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body.contains("Line 2: &#39;bob&#39; already exists")
+                || body.contains("Line 2: 'bob' already exists"),
+            "{body}"
+        );
+        assert!(
+            users::find_auth(&h.state.pool, "fresh")
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing was created"
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_creation_is_for_admins_only() {
+        let h = Harness::new().await;
+        let op = h.as_user("olga", Role::Operator).await;
+        let viewer = h.as_user("vera", Role::Viewer).await;
+        for cookie in [&op, &viewer] {
+            let (status, _, _) = h
+                .post_as(cookie, "/users/bulk", "role=admin&names=mallory")
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        assert!(
+            users::find_auth(&h.state.pool, "mallory")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (_, page) = h.get("/users").await;
+        assert!(page.contains("Add several users"));
+    }
+
+    fn page_between<'a>(body: &'a str, start: &str, end: &str) -> &'a str {
+        body.split(start)
+            .nth(1)
+            .and_then(|rest| rest.split(end).next())
+            .unwrap_or_else(|| panic!("no {start} in the page"))
+    }
+
+    #[tokio::test]
+    async fn many_peers_with_generated_keys_get_configs_a_zip_and_their_access() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let h = Harness::new().await;
+        h.configure_endpoint().await;
+        h.add_resource("db", "10.20.1.5", "tcp", "5432").await;
+        h.add_group("team-a").await;
+        h.admin_post("/groups/1", "name=team-a&description=&resource=1")
+            .await;
+
+        let names = render::percent_encode("alice-laptop\nbob-phone\n# a comment\ncarol-mac");
+        let form = format!("mode=server&names={names}&group=1&notes=New+hires&expires=2999-12-31");
+        let (status, _, body) = h.admin_post("/peers/bulk", &form).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("3 peers created") && body.contains("shown only now"));
+        for name in ["alice-laptop", "bob-phone", "carol-mac"] {
+            assert!(
+                body.contains(&format!("download=\"{name}.conf\"")),
+                "{name}"
+            );
+        }
+
+        let zip_b64 = page_between(&body, "href=\"data:application/zip;base64,", "\"");
+        let bytes = STANDARD.decode(zip_b64).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(archive.len(), 6, "a .conf and a QR PNG per peer");
+        let mut conf = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("bob-phone.conf").unwrap(), &mut conf)
+            .unwrap();
+        assert!(
+            conf.contains("PrivateKey = ") && conf.contains("Address = 10.8.0.3/32"),
+            "{conf}"
+        );
+        let mut png = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("bob-phone-qr.png").unwrap(), &mut png)
+            .unwrap();
+        assert_eq!(&png[..4], b"\x89PNG");
+
+        assert_eq!(
+            h.live_ips(),
+            ["10.8.0.2", "10.8.0.3", "10.8.0.4"],
+            "all three are on the interface"
+        );
+        assert!(
+            h.ruleset()
+                .contains("elements = { 10.8.0.2, 10.8.0.3, 10.8.0.4 }"),
+            "and in the group"
+        );
+        let peer = store::get_peer(&h.state.pool, 1).await.unwrap().unwrap();
+        assert_eq!(
+            (peer.notes.as_str(), peer.expires_at.is_some()),
+            ("New hires", true)
+        );
+        let (_, detail) = h.get("/peers/1").await;
+        assert!(
+            !detail.contains("PrivateKey"),
+            "private keys are never stored"
+        );
+        let (_, log) = h.get("/audit").await;
+        assert!(log.contains("peer.bulk_create") && log.contains("3 peers"));
+    }
+
+    #[tokio::test]
+    async fn many_peers_in_client_mode_get_invite_links_or_their_own_keys() {
+        let h = Harness::new().await;
+        h.configure_endpoint().await;
+        let key = Harness::new_key();
+        let input = format!("{}{}", render::percent_encode("alice\ncarol,"), key);
+        let (status, _, body) = h
+            .admin_post("/peers/bulk", &format!("mode=client&names={input}"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains("2 peers created") && body.contains("1 invite link(s)"),
+            "{body}"
+        );
+
+        let link = page_between(&body, "http://invite.test", "</code>");
+        assert!(link.starts_with("/invite/"));
+        let (status, page) = h.get(link).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains("alice"), "the invite is for the pending peer");
+        assert!(
+            body.contains("public key registered"),
+            "carol needs nothing sent"
+        );
+        assert!(body.contains("download=\"invites.csv\""));
+
+        assert_eq!(
+            h.live_ips(),
+            ["10.8.0.3"],
+            "only carol, who supplied a key, is live; alice waits for her invite"
+        );
+        let (_, list) = h.get("/").await;
+        assert!(list.contains("waiting for public key"));
+    }
+
+    #[tokio::test]
+    async fn one_bad_line_creates_no_peers_at_all() {
+        let h = Harness::new().await;
+        h.configure_endpoint().await;
+        h.add_peer("existing", &[]).await;
+        let taken_key = store::get_peer(&h.state.pool, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .public_key
+            .unwrap()
+            .to_string();
+
+        let input = format!("fresh\nexisting\nbad!name\nreused,{taken_key}\nfine");
+        let (status, _, body) = h
+            .admin_post(
+                "/peers/bulk",
+                &format!("mode=client&names={}", render::percent_encode(&input)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("Nothing was created"));
+        assert!(
+            body.contains("Line 3") && body.contains("name must be"),
+            "{body}"
+        );
+        assert!(
+            body.contains("fresh\nexisting"),
+            "what was typed stays in the box"
+        );
+        assert_eq!(
+            store::list_peers(&h.state.pool).await.unwrap().len(),
+            1,
+            "only the existing peer"
+        );
+
+        let input = render::percent_encode("fresh\nexisting");
+        let (status, _, body) = h
+            .admin_post("/peers/bulk", &format!("mode=client&names={input}"))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body.contains("Line 2") && body.contains("already exists"),
+            "{body}"
+        );
+        let (status, _, body) = h
+            .admin_post(
+                "/peers/bulk",
+                &format!(
+                    "mode=client&names={taken}",
+                    taken = render::percent_encode(&format!("reused,{taken_key}"))
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("already belongs to another peer"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn generated_keys_need_the_server_endpoint_and_refuse_supplied_keys() {
+        let h = Harness::new().await;
+        let (status, _, body) = h.admin_post("/peers/bulk", "mode=server&names=alice").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("Set the server endpoint"));
+
+        h.configure_endpoint().await;
+        let with_key = render::percent_encode(&format!("alice,{}", generate_keypair().public));
+        let (status, _, body) = h
+            .admin_post("/peers/bulk", &format!("mode=server&names={with_key}"))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("only be given in client mode"));
+        assert_eq!(store::list_peers(&h.state.pool).await.unwrap().len(), 0);
+
+        let (status, _, body) = h
+            .admin_post("/peers/bulk", "mode=client&names=a&expires=soon")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("Access end must be a date"));
+    }
+
+    #[tokio::test]
+    async fn bulk_peer_creation_is_for_operators_and_admins() {
+        let h = Harness::new().await;
+        let viewer = h.as_user("vera", Role::Viewer).await;
+        let op = h.as_user("olga", Role::Operator).await;
+        assert_eq!(
+            h.get_as(&viewer, "/peers/bulk").await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            h.post_as(&viewer, "/peers/bulk", "mode=client&names=mallory")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(store::list_peers(&h.state.pool).await.unwrap().is_empty());
+
+        assert_eq!(h.get_as(&op, "/peers/bulk").await.0, StatusCode::OK);
+        assert_eq!(
+            h.post_as(&op, "/peers/bulk", "mode=client&names=olga-team1")
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (_, page) = h.get("/peers/new").await;
+        assert!(
+            page.contains("/peers/bulk"),
+            "the single-peer page links to the bulk page"
+        );
     }
 }

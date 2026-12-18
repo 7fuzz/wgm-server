@@ -26,6 +26,7 @@ tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
 wireguard-control = "2.0.0"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+zip = { version = "9.10.0", default-features = false }
 
 [dev-dependencies]
 http-body-util = "0.1.5"

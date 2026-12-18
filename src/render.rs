@@ -130,6 +130,20 @@ pub fn qr_png(text: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Bundles files into an uncompressed ZIP (configs and PNGs are tiny, so no compression is needed).
+pub fn zip_files(files: &[(String, Vec<u8>)]) -> Option<Vec<u8>> {
+    use std::io::Write;
+
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in files {
+        writer.start_file(name.as_str(), options).ok()?;
+        writer.write_all(bytes).ok()?;
+    }
+    Some(writer.finish().ok()?.into_inner())
+}
+
 /// Escapes everything except RFC 3986 unreserved characters, for use in a `data:` URL.
 pub fn percent_encode(text: &str) -> String {
     text.bytes()
@@ -244,5 +258,20 @@ mod tests {
     fn percent_encoding_keeps_only_safe_characters() {
         assert_eq!(percent_encode("a b\n=+/"), "a%20b%0A%3D%2B%2F");
         assert_eq!(percent_encode("Az09-_.~"), "Az09-_.~");
+    }
+
+    #[test]
+    fn zip_files_round_trip() {
+        let files = vec![
+            ("alice.conf".to_string(), b"[Interface]\n".to_vec()),
+            ("bob.conf".to_string(), b"[Peer]\n".to_vec()),
+        ];
+        let bytes = zip_files(&files).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(archive.len(), 2);
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("bob.conf").unwrap(), &mut text)
+            .unwrap();
+        assert_eq!(text, "[Peer]\n");
     }
 }

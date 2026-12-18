@@ -63,12 +63,91 @@ pub fn normalize_username(username: &str) -> String {
 
 pub fn validate_username(username: &str) -> Result<(), String> {
     let valid = (3..=32).contains(&username.len())
+        && username.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && username
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
     valid.then_some(()).ok_or_else(|| {
-        "Username must be 3–32 characters: lowercase letters, digits, '.', '_' or '-'.".to_string()
+        "Username must be 3–32 characters: lowercase letters, digits, '.', '_' or '-', starting with a letter or digit."
+            .to_string()
     })
+}
+
+pub const MAX_BULK_USERS: usize = 50;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkEntry {
+    pub line: usize,
+    pub username: String,
+    pub role: Role,
+}
+
+/// One user per line: `username` or `username,role` (comma, semicolon, tab or space).
+/// Blank lines and lines starting with `#` are ignored. Reports every problem at once.
+pub fn parse_bulk(input: &str, default_role: Role) -> Result<Vec<BulkEntry>, Vec<String>> {
+    let mut entries: Vec<BulkEntry> = Vec::new();
+    let mut errors = Vec::new();
+    for (index, raw) in input.lines().enumerate() {
+        let number = index + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .filter(|part| !part.is_empty());
+        let name = parts.next().expect("a non-empty line has a first part");
+        let role_text = parts.next();
+        if parts.next().is_some() {
+            errors.push(format!(
+                "Line {number}: expected `username` or `username,role`."
+            ));
+            continue;
+        }
+        let username = normalize_username(name);
+        if let Err(message) = validate_username(&username) {
+            errors.push(format!("Line {number}: '{name}': {message}"));
+            continue;
+        }
+        let role = match role_text {
+            None => default_role,
+            Some(text) => match text.to_ascii_lowercase().parse::<Role>() {
+                Ok(role) => role,
+                Err(_) => {
+                    errors.push(format!(
+                        "Line {number}: '{text}' is not a role (admin, operator or viewer)."
+                    ));
+                    continue;
+                }
+            },
+        };
+        if let Some(first) = entries.iter().find(|e| e.username == username) {
+            errors.push(format!(
+                "Line {number}: '{username}' is already listed on line {}.",
+                first.line
+            ));
+            continue;
+        }
+        entries.push(BulkEntry {
+            line: number,
+            username,
+            role,
+        });
+    }
+    if entries.len() > MAX_BULK_USERS {
+        errors.push(format!(
+            "At most {MAX_BULK_USERS} users at once; you listed {}.",
+            entries.len()
+        ));
+    }
+    if entries.is_empty() && errors.is_empty() {
+        errors.push("Enter at least one username.".to_string());
+    }
+    if errors.is_empty() {
+        Ok(entries)
+    } else {
+        Err(errors)
+    }
 }
 
 pub fn validate_password(password: &str, username: &str) -> Result<(), String> {
@@ -143,6 +222,9 @@ mod tests {
             "x".repeat(33).as_str(),
             "né",
             "a/b",
+            "-dash",
+            ".dot",
+            "_under",
         ] {
             assert!(validate_username(bad).is_err(), "{bad}");
         }
@@ -172,5 +254,49 @@ mod tests {
             a.chars()
                 .all(|c| c == '-' || PASSWORD_ALPHABET.contains(&(c as u8)))
         );
+    }
+
+    #[test]
+    fn bulk_lines_accept_several_separators_comments_and_default_roles() {
+        let input = "# new hires\n\nAlice\nbob,viewer\ncarol;admin\n  dave   operator  \n";
+        let entries = parse_bulk(input, Role::Viewer).unwrap();
+        let summary: Vec<_> = entries
+            .iter()
+            .map(|e| (e.line, e.username.as_str(), e.role))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (3, "alice", Role::Viewer),
+                (4, "bob", Role::Viewer),
+                (5, "carol", Role::Admin),
+                (6, "dave", Role::Operator)
+            ]
+        );
+    }
+
+    #[test]
+    fn bulk_reports_every_problem_with_its_line_number() {
+        let input = "alice\nx\nbob,root\nalice\ncarol,viewer,extra\n-bad";
+        let errors = parse_bulk(input, Role::Viewer).unwrap_err();
+        assert_eq!(errors.len(), 5, "{errors:?}");
+        assert!(errors[0].starts_with("Line 2: 'x'"));
+        assert!(errors[1].contains("Line 3") && errors[1].contains("not a role"));
+        assert!(errors[2].contains("Line 4") && errors[2].contains("already listed on line 1"));
+        assert!(errors[3].contains("Line 5") && errors[3].contains("expected"));
+        assert!(errors[4].starts_with("Line 6: '-bad'"));
+    }
+
+    #[test]
+    fn bulk_rejects_empty_input_and_too_many_users() {
+        assert_eq!(
+            parse_bulk("", Role::Viewer).unwrap_err(),
+            ["Enter at least one username."]
+        );
+        assert!(parse_bulk("# only a comment\n\n", Role::Viewer).is_err());
+        let fifty: String = (0..50).map(|i| format!("user{i:02}\n")).collect();
+        assert_eq!(parse_bulk(&fifty, Role::Viewer).unwrap().len(), 50);
+        let fifty_one = format!("{fifty}user50\n");
+        assert!(parse_bulk(&fifty_one, Role::Viewer).unwrap_err()[0].contains("At most 50"));
     }
 }

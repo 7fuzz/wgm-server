@@ -75,6 +75,27 @@ pub async fn create_user(
         .map_err(map_unique)
 }
 
+/// Creates every user or none: a name clash rolls the whole batch back.
+pub async fn create_users(
+    pool: &SqlitePool,
+    users: &[(String, String, Role)],
+) -> Result<(), UserError> {
+    let mut tx = pool.begin().await?;
+    for (username, password_hash, role) in users {
+        sqlx::query(
+            "INSERT INTO users (username, password_hash, role, must_change_password) VALUES (?, ?, ?, 1)",
+        )
+        .bind(username)
+        .bind(password_hash)
+        .bind(role.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_unique)?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn find_auth(pool: &SqlitePool, username: &str) -> Result<Option<UserAuth>, sqlx::Error> {
     sqlx::query(select_user!("WHERE username = ?"))
         .bind(username)
@@ -426,6 +447,35 @@ mod tests {
                 .await
                 .is_err(),
             "the old table is gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bulk_insert_is_all_or_nothing() {
+        let (_dir, pool) = pool().await;
+        create_user(&pool, "existing", "h", Role::Viewer, false)
+            .await
+            .unwrap();
+        let batch = vec![
+            ("one".to_string(), "h1".to_string(), Role::Operator),
+            ("existing".to_string(), "h2".to_string(), Role::Viewer),
+            ("three".to_string(), "h3".to_string(), Role::Viewer),
+        ];
+        assert!(matches!(
+            create_users(&pool, &batch).await,
+            Err(UserError::NameTaken)
+        ));
+        assert_eq!(
+            count_users(&pool).await.unwrap(),
+            1,
+            "nothing from the failed batch was kept"
+        );
+
+        create_users(&pool, &batch[..1]).await.unwrap();
+        let created = find_auth(&pool, "one").await.unwrap().unwrap();
+        assert_eq!(
+            (created.user.role, created.user.must_change_password),
+            (Role::Operator, true)
         );
     }
 }

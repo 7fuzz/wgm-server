@@ -346,6 +346,121 @@ fn selected(current: &str, value: &str) -> bool {
     current == value
 }
 
+pub struct BulkSecret {
+    pub name: String,
+    pub ip: std::net::Ipv4Addr,
+    pub config_text: String,
+    pub qr_svg: Option<String>,
+    pub conf_href: String,
+    pub png_href: Option<String>,
+}
+
+pub fn bulk_peers_secret_page(items: &[BulkSecret], zip_href: Option<&str>) -> Html {
+    layout(
+        "Peers created",
+        true,
+        html! {
+            h1 { (items.len()) " peers created" }
+            p class="notice" { "The private keys are shown only now and are not stored. Hand each config to its user, or download everything once, then leave this page." }
+            @if let Some(href) = zip_href {
+                div class="actions" { a class="button" href=(href) download="peer-configs.zip" { "Download all (.zip: .conf and QR PNG)" } }
+            }
+            @for item in items {
+                h2 { (item.name) " " code { (item.ip) } }
+                div class="actions" {
+                    a class="button" href=(item.conf_href) download=(format!("{}.conf", item.name)) { "Download .conf" }
+                    @if let Some(png) = &item.png_href {
+                        a class="button" href=(png) download=(format!("{}-qr.png", item.name)) { "Download QR (PNG)" }
+                    }
+                }
+                details {
+                    summary { "Show QR code and config" }
+                    @if let Some(svg) = &item.qr_svg { div class="qr" { (Html::from_already_escaped(svg.clone())) } }
+                    pre { (item.config_text) }
+                }
+            }
+            p { a class="button" href="/" { "Done" } }
+        },
+    )
+}
+
+pub struct BulkInvite {
+    pub name: String,
+    pub ip: std::net::Ipv4Addr,
+    pub link: Option<String>,
+}
+
+pub fn bulk_peers_invites_page(items: &[BulkInvite], csv_href: &str) -> Html {
+    let pending = items.iter().filter(|i| i.link.is_some()).count();
+    let csv: String = items
+        .iter()
+        .map(|i| format!("{},{},{}\n", i.name, i.ip, i.link.as_deref().unwrap_or("")))
+        .collect();
+    layout(
+        "Peers created",
+        true,
+        html! {
+            h1 { (items.len()) " peers created" }
+            @if pending > 0 {
+                p class="notice" { (pending) " invite link(s) below work once and expire in 72 hours. They are shown only now." }
+                div class="actions" { a class="button" href=(csv_href) download="invites.csv" { "Download CSV" } }
+            }
+            div class="table-wrap" { table {
+                thead { tr { th { "Peer" } th { "VPN address" } th { "Invite link" } } }
+                tbody { @for item in items { tr {
+                    td { (item.name) } td { code { (item.ip) } }
+                    td { @match &item.link { Some(link) => code { (link) }, None => span class="hint" { "public key registered, nothing to send" } } }
+                } } }
+            } }
+            @if pending > 0 { h2 { "As CSV" } pre { "name,address,invite_link\n" (csv) } }
+            p { a class="button" href="/" { "Done" } }
+        },
+    )
+}
+
+pub fn bulk_peers_page(
+    errors: &[String],
+    form: &crate::web::BulkPeersForm,
+    groups: &[Group],
+) -> Html {
+    let mode = if form.mode.is_empty() {
+        "client"
+    } else {
+        &form.mode
+    };
+    layout(
+        "Add many peers",
+        true,
+        html! {
+            h1 { "Add many peers" }
+            p class="hint" { a href="/peers/new" { "← Add a single peer" } }
+            @if !errors.is_empty() {
+                div class="error" {
+                    p { strong { "Nothing was created." } " Fix these and submit again:" }
+                    ul { @for e in errors { li { (e) } } }
+                }
+            }
+            form class="stack" method="post" action="/peers/bulk" {
+                label { "Key mode"
+                    select name="mode" {
+                        option value="client" selected[mode == "client"] { "Clients generate their own keys (invite links, or a public key per line)" }
+                        option value="server" selected[mode == "server"] { "Generate the keys here (configs and QR codes shown once)" }
+                    }
+                }
+                label { "Peers, one per line"
+                    textarea name="names" rows="8" placeholder="alice-laptop\nbob-phone\ncarol-mac,<her public key>\n# lines starting with # are ignored" { (form.names) }
+                    span class="hint" { "Format: " code { "name" } ", or " code { "name,public_key" } " in client mode. Up to 50 at once. Either all are created or none." }
+                }
+                (group_checkboxes(groups, &form.group, "Groups for all of them", "Applied to every peer in the list. You can change a single peer later."))
+                label { "Notes (optional)" input name="notes" value=(form.notes) maxlength="200" placeholder="who they are, which team"; }
+                label { "Access ends (optional)" input type="date" name="expires" value=(form.expires);
+                    span class="hint" { "For temporary access: all of them are removed automatically at the end of this day (UTC)." } }
+                button class="primary" { "Create peers" }
+            }
+        },
+    )
+}
+
 pub fn new_peer_page(error: Option<&str>, form: &NewPeerForm, groups: &[Group]) -> Html {
     let mode = if form.mode.is_empty() {
         "client"
@@ -357,6 +472,7 @@ pub fn new_peer_page(error: Option<&str>, form: &NewPeerForm, groups: &[Group]) 
         true,
         html! {
             h1 { "Add peer" }
+            p class="hint" { a href="/peers/bulk" { "Add many peers at once →" } }
             @if let Some(error) = error { p class="error" { (error) } }
             form class="stack" method="post" action="/peers" {
                 label { "Name" input name="name" value=(form.name) required maxlength="32" placeholder="alice-laptop"; }
@@ -857,7 +973,19 @@ fn user_status(user: &User) -> (&'static str, &'static str) {
     }
 }
 
-pub fn users_page(users: &[User], me: i64, error: Option<&str>, form: &UserForm) -> Html {
+pub struct BulkView<'a> {
+    pub text: &'a str,
+    pub role: &'a str,
+    pub errors: &'a [String],
+}
+
+pub fn users_page(
+    users: &[User],
+    me: i64,
+    error: Option<&str>,
+    form: &UserForm,
+    bulk: &BulkView,
+) -> Html {
     let role = if form.role.is_empty() {
         "operator"
     } else {
@@ -892,6 +1020,47 @@ pub fn users_page(users: &[User], me: i64, error: Option<&str>, form: &UserForm)
                     span class="hint" { "Leave empty to generate one. Either way the user must choose a new password at first sign-in." } }
                 button class="primary" { "Add user" }
             }
+            h2 { "Add several users" }
+            @if !bulk.errors.is_empty() {
+                div class="error" {
+                    p { strong { "Nothing was created." } " Fix these lines and submit again:" }
+                    ul { @for e in bulk.errors { li { (e) } } }
+                }
+            }
+            form class="stack" method="post" action="/users/bulk" {
+                label { "Users, one per line"
+                    textarea name="names" rows="8" placeholder="alice\nbob,viewer\ncarol,operator\n# lines starting with # are ignored" { (bulk.text) }
+                    span class="hint" { "Format: " code { "username" } " or " code { "username,role" } ". Up to 50 at once. Either all are created or none." }
+                }
+                label { "Role for lines without one"
+                    select name="role" { @for r in Role::ALL { option value=(r.as_str()) selected[(if bulk.role.is_empty() { "viewer" } else { bulk.role }) == r.as_str()] { (r.as_str()) " — " (r.description()) } } }
+                }
+                span class="hint" { "Passwords are generated, shown once on the next page, and each user must choose their own at first sign-in." }
+                button class="primary" { "Create users" }
+            }
+        },
+    )
+}
+
+pub fn bulk_credentials_page(created: &[(String, Role, String)], csv_href: &str) -> Html {
+    let csv: String = created
+        .iter()
+        .map(|(u, r, p)| format!("{u},{},{p}\n", r.as_str()))
+        .collect();
+    layout(
+        "Users created",
+        true,
+        html! {
+            h1 { (created.len()) " users created" }
+            p class="notice" { "These passwords are shown only now. Hand each one to its user securely; they must choose a new password at first sign-in." }
+            div class="actions" { a class="button" href=(csv_href) download="new-users.csv" { "Download CSV" } }
+            div class="table-wrap" { table {
+                thead { tr { th { "Username" } th { "Role" } th { "Temporary password" } } }
+                tbody { @for (username, role, password) in created { tr { td { (username) } td { (role.as_str()) } td { code { (password) } } } } }
+            } }
+            h2 { "As CSV" }
+            pre { "username,role,password\n" (csv) }
+            p { a class="button" href="/users" { "Done" } }
         },
     )
 }

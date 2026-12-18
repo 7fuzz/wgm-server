@@ -115,6 +115,64 @@ pub async fn create_peer(
     Ok(get_peer(pool, id).await?.expect("peer was just inserted"))
 }
 
+pub struct BulkPeer {
+    pub peer: NewPeer,
+    pub invite: Option<InviteSecret>,
+}
+
+/// Creates every peer, with its address, groups, notes, expiry and invite, or none of them.
+pub async fn create_peers(
+    pool: &SqlitePool,
+    subnet: Ipv4Net,
+    batch: Vec<BulkPeer>,
+    notes: &str,
+    expires_at: Option<DateTime<Utc>>,
+    group_ids: &[i64],
+) -> Result<Vec<Peer>, StoreError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let used: Vec<String> = sqlx::query_scalar("SELECT ip FROM peers")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut used: Vec<Ipv4Addr> = used.iter().filter_map(|ip| ip.parse().ok()).collect();
+
+    let mut ids = Vec::with_capacity(batch.len());
+    for BulkPeer { peer, invite } in batch {
+        let ip = ipam::next_free(subnet, &used).ok_or(StoreError::SubnetFull)?;
+        used.push(ip);
+        let id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO peers (name, public_key, ip, allowed_ips, key_mode, notes, expires_at, invite_token_hash, invite_expires_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(&peer.name)
+        .bind(peer.public_key.as_ref().map(ToString::to_string))
+        .bind(ip.to_string())
+        .bind(peer.allowed_ips.to_string())
+        .bind(peer.key_mode.as_str())
+        .bind(notes)
+        .bind(expires_at.map(timestamp))
+        .bind(invite.as_ref().map(|i| i.hash.clone()))
+        .bind(invite.as_ref().map(|i| i.expires_at.clone()))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_unique_violation)?;
+        for group_id in group_ids {
+            sqlx::query("INSERT OR IGNORE INTO peer_groups (peer_id, group_id) VALUES (?, ?)")
+                .bind(id)
+                .bind(group_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        ids.push(id);
+    }
+    tx.commit().await?;
+
+    let mut created = Vec::with_capacity(ids.len());
+    for id in ids {
+        created.push(get_peer(pool, id).await?.expect("peer was just inserted"));
+    }
+    Ok(created)
+}
+
 fn map_unique_violation(error: sqlx::Error) -> StoreError {
     match unique_violation_target(&error) {
         Some(message) if message.contains("peers.name") => StoreError::NameTaken,
@@ -223,16 +281,33 @@ fn hash_token(token: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
 }
 
-pub async fn create_invite(pool: &SqlitePool, peer_id: i64) -> Result<Invite, sqlx::Error> {
+/// A fresh invite: the token goes to the user, only its hash is stored.
+pub struct InviteSecret {
+    pub token: String,
+    hash: String,
+    expires_at: String,
+}
+
+pub fn new_invite() -> InviteSecret {
     let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>());
-    let expires = Utc::now() + Duration::hours(INVITE_TTL_HOURS);
+    InviteSecret {
+        hash: hash_token(&token),
+        expires_at: (Utc::now() + Duration::hours(INVITE_TTL_HOURS)).to_rfc3339(),
+        token,
+    }
+}
+
+pub async fn create_invite(pool: &SqlitePool, peer_id: i64) -> Result<Invite, sqlx::Error> {
+    let invite = new_invite();
     sqlx::query("UPDATE peers SET invite_token_hash = ?, invite_expires_at = ? WHERE id = ?")
-        .bind(hash_token(&token))
-        .bind(expires.to_rfc3339())
+        .bind(&invite.hash)
+        .bind(&invite.expires_at)
         .bind(peer_id)
         .execute(pool)
         .await?;
-    Ok(Invite { token })
+    Ok(Invite {
+        token: invite.token,
+    })
 }
 
 pub async fn peer_for_invite(pool: &SqlitePool, token: &str) -> Result<Option<Peer>, sqlx::Error> {
@@ -494,5 +569,92 @@ mod tests {
             update_peer_details(&pool, old.id, "live", "", None).await,
             Err(StoreError::NameTaken)
         ));
+    }
+
+    fn bulk(name: &str, with_key: bool, invite: bool) -> BulkPeer {
+        BulkPeer {
+            peer: new_peer(name, with_key.then(|| generate_keypair().public)),
+            invite: invite.then(new_invite),
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_creation_allocates_addresses_and_stores_everything() {
+        let (_dir, pool) = test_pool().await;
+        sqlx::query("INSERT INTO access_groups (name) VALUES ('g')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let invite = new_invite();
+        let token = invite.token.clone();
+        let batch = vec![
+            bulk("alice", true, false),
+            BulkPeer {
+                peer: new_peer("bob", None),
+                invite: Some(invite),
+            },
+        ];
+        let when = Utc::now() + Duration::days(3);
+        let created = create_peers(
+            &pool,
+            "10.8.0.0/24".parse().unwrap(),
+            batch,
+            "new hires",
+            Some(when),
+            &[1],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            created.iter().map(|p| p.ip.to_string()).collect::<Vec<_>>(),
+            ["10.8.0.2", "10.8.0.3"]
+        );
+        assert!(
+            created
+                .iter()
+                .all(|p| p.notes == "new hires" && p.expires_at.is_some())
+        );
+        assert_eq!(
+            peer_for_invite(&pool, &token).await.unwrap().unwrap().name,
+            "bob"
+        );
+        let in_group: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM peer_groups WHERE group_id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(in_group, 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_bulk_creation_leaves_nothing_behind() {
+        let (_dir, pool) = test_pool().await;
+        let subnet: Ipv4Net = "10.8.0.0/29".parse().unwrap();
+        create_peer(&pool, subnet, new_peer("existing", None))
+            .await
+            .unwrap();
+
+        let clash = vec![bulk("fresh", true, false), bulk("existing", true, false)];
+        assert!(matches!(
+            create_peers(&pool, subnet, clash, "", None, &[]).await,
+            Err(StoreError::NameTaken)
+        ));
+
+        let too_many: Vec<BulkPeer> = (0..10)
+            .map(|i| bulk(&format!("p{i}"), true, false))
+            .collect();
+        assert!(matches!(
+            create_peers(&pool, subnet, too_many, "", None, &[]).await,
+            Err(StoreError::SubnetFull)
+        ));
+
+        let names: Vec<String> = list_peers(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, ["existing"], "neither failed batch created anything");
     }
 }
