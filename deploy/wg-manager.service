@@ -1,0 +1,22 @@
+[Unit]
+Description=WireGuard peer manager
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+
+[Service]
+User=wg-manager
+Group=wg-manager
+WorkingDirectory=/var/lib/wg-manager
+ExecStart=/usr/local/bin/wg-manager -c /etc/wg-manager/config.toml serve
+Restart=on-failure
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/wg-manager
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

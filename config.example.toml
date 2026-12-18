@@ -1,0 +1,12 @@
+[server]
+# Admin UI. Keep this on localhost or the VPN address.
+listen = "127.0.0.1:8080"
+database = "wg-manager.db"
+# Optional: serve only the /invite pages on a separate address that new users can
+# reach before they have a VPN, and the URL to put in the invite links.
+# invite_listen = "0.0.0.0:8081"
+# public_url = "https://invite.example.com"
+
+[wireguard]
+interface = "wg0"
+subnet = "10.8.0.0/24"
