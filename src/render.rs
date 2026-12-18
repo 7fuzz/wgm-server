@@ -113,6 +113,35 @@ pub fn qr_svg(text: &str) -> Option<String> {
     )
 }
 
+pub fn qr_png(text: &str) -> Option<Vec<u8>> {
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    let image = code
+        .render::<image::Luma<u8>>()
+        .min_dimensions(640, 640)
+        .quiet_zone(true)
+        .build();
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageLuma8(image)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .ok()?;
+    Some(bytes)
+}
+
+/// Escapes everything except RFC 3986 unreserved characters, for use in a `data:` URL.
+pub fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,5 +224,25 @@ mod tests {
     #[test]
     fn qr_code_renders_as_svg() {
         assert!(qr_svg("hello").unwrap().contains("<svg"));
+    }
+
+    #[test]
+    fn the_png_qr_code_decodes_back_to_the_config() {
+        let config = "[Interface]\nPrivateKey = abc\nAddress = 10.8.0.2/32\n\n[Peer]\nEndpoint = 1.2.3.4:51820\n";
+        let png = qr_png(config).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let gray = image::load_from_memory(&png).unwrap().to_luma8();
+        assert!(gray.width() >= 640);
+        let mut prepared = rqrr::PreparedImage::prepare(gray);
+        let mut grids = prepared.detect_grids();
+        assert_eq!(grids.len(), 1, "exactly one QR code");
+        let (_, decoded) = grids.remove(0).decode().unwrap();
+        assert_eq!(decoded, config, "scanning the image gives the same config");
+    }
+
+    #[test]
+    fn percent_encoding_keeps_only_safe_characters() {
+        assert_eq!(percent_encode("a b\n=+/"), "a%20b%0A%3D%2B%2F");
+        assert_eq!(percent_encode("Az09-_.~"), "Az09-_.~");
     }
 }

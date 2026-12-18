@@ -721,7 +721,25 @@ fn secret_config_response(
         settings,
     });
     let qr = render::qr_svg(&text);
-    page(views::secret_config_page(title, peer, &text, qr.as_deref()))
+    let downloads = views::SecretDownloads {
+        conf_href: format!(
+            "data:text/plain;charset=utf-8,{}",
+            render::percent_encode(&text)
+        ),
+        conf_name: format!("{}.conf", peer.name),
+        png_href: render::qr_png(&text).map(|png| {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            format!("data:image/png;base64,{}", STANDARD.encode(png))
+        }),
+        png_name: format!("{}-qr.png", peer.name),
+    };
+    page(views::secret_config_page(
+        title,
+        peer,
+        &text,
+        qr.as_deref(),
+        &downloads,
+    ))
 }
 
 async fn invite_response(state: &AppState, peer: &Peer) -> HandlerResult {
@@ -2279,6 +2297,35 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("PrivateKey = "));
+        assert!(body.contains("download=\"bob.conf\"") && body.contains("download=\"bob-qr.png\""));
+        assert!(
+            body.contains("href=\"data:image/png;base64,iVBORw0KGgo"),
+            "the QR code can be downloaded as a PNG"
+        );
+        let encoded = body
+            .split("href=\"data:text/plain;charset=utf-8,")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("a .conf download link");
+        let decoded = {
+            let bytes = encoded.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    out.push(u8::from_str_radix(&encoded[i + 1..i + 3], 16).unwrap());
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            String::from_utf8(out).unwrap()
+        };
+        assert!(
+            decoded.starts_with("[Interface]\nPrivateKey = ") && decoded.contains("[Peer]"),
+            "{decoded}"
+        );
         assert!(!body.contains(PRIVATE_KEY_PLACEHOLDER_ESCAPED));
         assert_eq!(harness.live_ips(), ["10.8.0.2"]);
 

@@ -723,7 +723,20 @@ pub fn peer_page(
     )
 }
 
-pub fn secret_config_page(title: &str, peer: &Peer, config_text: &str, qr: Option<&str>) -> Html {
+pub struct SecretDownloads {
+    pub conf_href: String,
+    pub conf_name: String,
+    pub png_href: Option<String>,
+    pub png_name: String,
+}
+
+pub fn secret_config_page(
+    title: &str,
+    peer: &Peer,
+    config_text: &str,
+    qr: Option<&str>,
+    downloads: &SecretDownloads,
+) -> Html {
     layout(
         title,
         true,
@@ -731,6 +744,12 @@ pub fn secret_config_page(title: &str, peer: &Peer, config_text: &str, qr: Optio
             h1 { (title) }
             p class="notice" { "The private key is shown only now and is not stored. Hand this config to the user, then leave this page." }
             @if let Some(svg) = qr { div class="qr" { (Html::from_already_escaped(svg.to_string())) } }
+            div class="actions" {
+                a class="button" href=(downloads.conf_href) download=(downloads.conf_name) { "Download .conf" }
+                @if let Some(png) = &downloads.png_href {
+                    a class="button" href=(png) download=(downloads.png_name) { "Download QR (PNG)" }
+                }
+            }
             pre { (config_text) }
             p { a class="button" href=(format!("/peers/{}", peer.id)) { "Go to peer" } }
         },
