@@ -38,7 +38,7 @@ pub struct NewPeer {
 macro_rules! select_peer {
     ($tail:literal) => {
         concat!(
-            "SELECT id, name, public_key, ip, allowed_ips, key_mode, enabled, created_at, invite_expires_at FROM peers ",
+            "SELECT id, name, public_key, ip, allowed_ips, key_mode, enabled, created_at, notes, expires_at, invite_expires_at FROM peers ",
             $tail
         )
     };
@@ -70,6 +70,15 @@ fn peer_from_row(row: &SqliteRow) -> Result<Peer, sqlx::Error> {
             .map_err(|e| decode_error(format!("stored allowed ips: {e}")))?,
         key_mode: key_mode.parse().map_err(decode_error)?,
         enabled: row.try_get("enabled")?,
+        notes: row.try_get("notes")?,
+        expires_at: row
+            .try_get::<Option<String>, _>("expires_at")?
+            .map(|text| {
+                DateTime::parse_from_rfc3339(&text)
+                    .map(|t| t.with_timezone(&Utc))
+                    .map_err(|_| decode_error(format!("stored expiry '{text}'")))
+            })
+            .transpose()?,
         created_at: row.try_get::<DateTime<Utc>, _>("created_at")?,
     })
 }
@@ -160,10 +169,35 @@ pub async fn delete_peer(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> 
     Ok(())
 }
 
+/// Fixed-width UTC timestamps compare correctly as text in SQL.
+pub fn timestamp(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+pub async fn update_peer_details(
+    pool: &SqlitePool,
+    id: i64,
+    name: &str,
+    notes: &str,
+    expires_at: Option<DateTime<Utc>>,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE peers SET name = ?, notes = ?, expires_at = ? WHERE id = ?")
+        .bind(name)
+        .bind(notes)
+        .bind(expires_at.map(timestamp))
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(map_unique_violation)?;
+    Ok(())
+}
+
 pub async fn desired_peers(pool: &SqlitePool) -> Result<Vec<DesiredPeer>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT public_key, ip FROM peers WHERE enabled = 1 AND public_key IS NOT NULL",
+        "SELECT public_key, ip FROM peers WHERE enabled = 1 AND public_key IS NOT NULL \
+         AND (expires_at IS NULL OR expires_at > ?)",
     )
+    .bind(timestamp(Utc::now()))
     .fetch_all(pool)
     .await?;
     rows.iter()
@@ -255,37 +289,6 @@ pub async fn save_setting(
         }
     }
     Ok(())
-}
-
-pub async fn create_admin(
-    pool: &SqlitePool,
-    username: &str,
-    password_hash: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO admins (username, password_hash) VALUES (?, ?) ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash",
-    )
-    .bind(username)
-    .bind(password_hash)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-pub async fn admin_password_hash(
-    pool: &SqlitePool,
-    username: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT password_hash FROM admins WHERE username = ?")
-        .bind(username)
-        .fetch_optional(pool)
-        .await
-}
-
-pub async fn admin_count(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM admins")
-        .fetch_one(pool)
-        .await
 }
 
 #[cfg(test)]
@@ -453,5 +456,43 @@ mod tests {
         assert_eq!(load_settings(&pool).await.unwrap()["endpoint"], "b:2");
         save_setting(&pool, "endpoint", None).await.unwrap();
         assert!(load_settings(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_peers_are_not_desired_and_details_round_trip() {
+        let (_dir, pool) = test_pool().await;
+        let live = create_peer(
+            &pool,
+            subnet(),
+            new_peer("live", Some(generate_keypair().public)),
+        )
+        .await
+        .unwrap();
+        let old = create_peer(
+            &pool,
+            subnet(),
+            new_peer("old", Some(generate_keypair().public)),
+        )
+        .await
+        .unwrap();
+        let past = Utc::now() - Duration::days(1);
+        let future = Utc::now() + Duration::days(1);
+        update_peer_details(&pool, old.id, "old", "gone", Some(past))
+            .await
+            .unwrap();
+        update_peer_details(&pool, live.id, "live", "here", Some(future))
+            .await
+            .unwrap();
+
+        let desired = desired_peers(&pool).await.unwrap();
+        assert_eq!(desired.len(), 1);
+        assert_eq!(desired[0].ip, live.ip);
+        let stored = get_peer(&pool, old.id).await.unwrap().unwrap();
+        assert_eq!(stored.notes, "gone");
+        assert!(stored.is_expired_at(Utc::now()));
+        assert!(matches!(
+            update_peer_details(&pool, old.id, "live", "", None).await,
+            Err(StoreError::NameTaken)
+        ));
     }
 }

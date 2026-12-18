@@ -23,6 +23,31 @@ Requirements and limits:
 - Groups control traffic *through* the hub. Services on the hub itself (SSH, this admin UI) are not filtered by groups and rely on their own authentication.
 - IPv4 only. Needs the `nft` binary (package `nftables`) and `CAP_NET_ADMIN`, which the systemd unit already grants.
 
+## Users and roles
+
+People who sign in to the manager are separate from VPN peers.
+
+| Role | Can |
+|---|---|
+| **viewer** | look at everything except settings, users and the audit log |
+| **operator** | manage peers (add, disable, delete, rotate keys, invite links, details) and decide who is in which group |
+| **admin** | everything, including groups and what they may reach, resources, settings, users and the audit log |
+
+- Admins add users on the **Users** page. The manager generates a password (or takes one you type), shows it once, and the user must choose their own at first sign-in. Disabling, deleting, resetting a password or changing a role takes effect immediately and signs the user out.
+- You cannot disable, demote, delete or reset your own account, and the last active admin is protected.
+- Passwords need at least 12 characters. Five wrong attempts lock the username and the client address for five minutes; unknown usernames and wrong passwords look identical.
+- Everyone can change their password and sign out other sessions under **Account**. Changing a password signs out the other sessions.
+- Important actions (sign-ins, peer, group, resource, settings and user changes) are written to the **Audit** log, which only admins can read. Passwords are never logged.
+- The first admin is created from the command line, which also resets an existing admin's password:
+
+  ```sh
+  wg-manager -c /etc/wg-manager/config.toml create-admin <username>
+  ```
+
+## Peer details
+
+Each peer has a name, optional notes and an optional end date. At the end of that day (UTC) the peer is removed from the WireGuard interface and the firewall automatically (checked every 30 s); clearing the date restores access. The peer list can be searched and filtered, and refreshes itself.
+
 ## What it does
 
 - Adds, enables/disables, rotates and deletes peers, applying changes to the live interface via netlink without dropping other tunnels. The database is the source of truth and is re-applied on startup and every 30 s (so a `wg-quick down/up` does not lose peers).

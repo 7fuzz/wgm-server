@@ -6,6 +6,7 @@ mod domain;
 mod firewall;
 mod render;
 mod store;
+mod users;
 mod views;
 mod web;
 mod wg;
@@ -74,15 +75,21 @@ fn read_new_password(username: &str) -> anyhow::Result<String> {
 }
 
 async fn create_admin(config: Config, username: &str) -> anyhow::Result<()> {
-    let password = read_new_password(username)?;
-    anyhow::ensure!(
-        password.len() >= 12,
-        "password must be at least 12 characters"
-    );
+    let username = domain::user::normalize_username(username);
+    domain::user::validate_username(&username).map_err(anyhow::Error::msg)?;
+    let password = read_new_password(&username)?;
+    domain::user::validate_password(&password, &username).map_err(anyhow::Error::msg)?;
 
     let pool = db::connect(&config.server.database).await?;
-    store::create_admin(&pool, username, &auth::hash_password(&password)?).await?;
-    println!("Admin '{username}' saved.");
+    match users::upsert_admin(&pool, &username, &auth::hash_password(&password)?).await? {
+        users::AdminOutcome::Created => println!("Admin '{username}' created."),
+        users::AdminOutcome::Reset => println!("Password for admin '{username}' reset."),
+        users::AdminOutcome::ExistsWithRole(role) => {
+            anyhow::bail!(
+                "'{username}' already exists as {role}; change their role in the web UI instead"
+            )
+        }
+    }
     Ok(())
 }
 
@@ -99,6 +106,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         subnet: config.wireguard.subnet,
         invite_base_url: config.server.invite_base_url().into(),
         sessions: Arc::default(),
+        login_guard: Arc::default(),
     };
 
     state.reconcile().await.with_context(|| {
@@ -119,18 +127,25 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             Some(addr) => {
                 let listener = tokio::net::TcpListener::bind(addr).await?;
                 tracing::info!(listen = %addr, "invite pages ready");
-                axum::serve(listener, web::invite_router(state.clone()))
-                    .with_graceful_shutdown(shutdown())
-                    .await?;
+                axum::serve(
+                    listener,
+                    web::invite_router(state.clone())
+                        .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(shutdown())
+                .await?;
             }
             None => std::future::pending::<()>().await,
         }
         anyhow::Ok(())
     };
     let admin_server = async {
-        axum::serve(admin_listener, admin)
-            .with_graceful_shutdown(shutdown())
-            .await?;
+        axum::serve(
+            admin_listener,
+            admin.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown())
+        .await?;
         anyhow::Ok(())
     };
     tokio::select! {

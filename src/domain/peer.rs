@@ -42,6 +42,7 @@ pub enum PeerStatus {
     Pending,
     Active,
     Disabled,
+    Expired,
 }
 
 #[derive(Debug, Clone)]
@@ -53,14 +54,25 @@ pub struct Peer {
     pub allowed_ips: AllowedIps,
     pub key_mode: KeyMode,
     pub enabled: bool,
+    pub notes: String,
+    pub expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 
 impl Peer {
+    pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at.is_some_and(|expires| expires <= now)
+    }
+
     pub fn status(&self) -> PeerStatus {
+        self.status_at(Utc::now())
+    }
+
+    pub fn status_at(&self, now: DateTime<Utc>) -> PeerStatus {
         match (&self.public_key, self.enabled) {
             (None, _) => PeerStatus::Pending,
             (Some(_), false) => PeerStatus::Disabled,
+            (Some(_), true) if self.is_expired_at(now) => PeerStatus::Expired,
             (Some(_), true) => PeerStatus::Active,
         }
     }
@@ -80,6 +92,8 @@ mod tests {
             allowed_ips: "10.8.0.1/32".parse().unwrap(),
             key_mode: KeyMode::Client,
             enabled,
+            notes: String::new(),
+            expires_at: None,
             created_at: Utc::now(),
         }
     }
@@ -102,5 +116,27 @@ mod tests {
             assert_eq!(mode.as_str().parse::<KeyMode>().unwrap(), mode);
         }
         assert!("other".parse::<KeyMode>().is_err());
+    }
+
+    #[test]
+    fn peers_expire_at_their_deadline() {
+        let key = generate_keypair().public;
+        let now = Utc::now();
+        let mut peer = peer(Some(key), true);
+        peer.expires_at = Some(now + chrono::Duration::hours(1));
+        assert_eq!(peer.status_at(now), PeerStatus::Active);
+        assert_eq!(
+            peer.status_at(now + chrono::Duration::hours(2)),
+            PeerStatus::Expired
+        );
+        assert!(
+            peer.is_expired_at(now + chrono::Duration::hours(1)),
+            "the deadline itself is expired"
+        );
+        peer.enabled = false;
+        assert_eq!(
+            peer.status_at(now + chrono::Duration::hours(2)),
+            PeerStatus::Disabled
+        );
     }
 }

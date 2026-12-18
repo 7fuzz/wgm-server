@@ -1,8 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Form, Router,
-    extract::{FromRequestParts, Path, Request, State},
+    extract::{ConnectInfo, FromRequestParts, Path, Request, State},
     http::{
         HeaderValue, StatusCode,
         header::{CONTENT_DISPOSITION, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE},
@@ -20,7 +20,10 @@ use sqlx::SqlitePool;
 use crate::{
     access_store::{self, AccessError, Group},
     auth::{self, SESSION_COOKIE, SESSION_TTL, Sessions},
-    domain::access::{self, NewResource},
+    domain::{
+        access::{self, NewResource},
+        user::{self, Role},
+    },
     domain::{
         key::{PublicKey, generate_keypair},
         peer::{KeyMode, Peer},
@@ -28,6 +31,7 @@ use crate::{
     firewall::{self, Firewall},
     render::{self, ClientConfig, ClientSettings, PRIVATE_KEY_PLACEHOLDER, Preset},
     store::{self, NewPeer, StoreError},
+    users::{self, User},
     views::{self, ConfigView, GroupDetail, PeerAccess, PeerRow, ResourceForm, SettingsView},
     wg::{self, PeerStats, WireGuard},
 };
@@ -48,9 +52,14 @@ pub struct AppState {
     pub subnet: Ipv4Net,
     pub invite_base_url: Arc<str>,
     pub sessions: Arc<Sessions>,
+    pub login_guard: Arc<auth::LoginGuard>,
 }
 
 impl AppState {
+    async fn audit(&self, user: &CurrentUser, action: &str, target: &str, detail: &str) {
+        users::record_audit(&self.pool, &user.username, action, target, detail).await;
+    }
+
     pub async fn reconcile(&self) -> anyhow::Result<()> {
         wg::reconcile(self.wg.clone(), store::desired_peers(&self.pool).await?).await?;
         self.reconcile_firewall().await;
@@ -193,16 +202,115 @@ fn redirect(to: &str) -> Response {
     Redirect::to(to).into_response()
 }
 
-pub struct Admin;
+#[derive(Clone, Debug)]
+pub struct CurrentUser {
+    pub id: i64,
+    pub username: String,
+    pub role: Role,
+    pub must_change_password: bool,
+    pub token: String,
+}
 
-impl FromRequestParts<AppState> for Admin {
-    type Rejection = Redirect;
+async fn load_session_user(state: &AppState, token: &str) -> Option<CurrentUser> {
+    let id = state.sessions.user_id(token)?;
+    let user = users::get_user(&state.pool, id).await.ok()??;
+    if user.disabled {
+        state.sessions.revoke(token);
+        return None;
+    }
+    Some(CurrentUser {
+        id: user.id,
+        username: user.username,
+        role: user.role,
+        must_change_password: user.must_change_password,
+        token: token.to_string(),
+    })
+}
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Redirect> {
-        auth::cookie_value(&parts.headers, SESSION_COOKIE)
-            .is_some_and(|token| state.sessions.is_valid(&token))
-            .then_some(Admin)
-            .ok_or(Redirect::to("/login"))
+/// Resolves the signed-in user once per request and lets pages know who is looking.
+async fn identify(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
+    let user = match auth::cookie_value(request.headers(), SESSION_COOKIE) {
+        Some(token) => load_session_user(&state, &token).await,
+        None => None,
+    };
+    let viewer = user.as_ref().map(|u| views::Viewer {
+        username: u.username.clone(),
+        role: u.role,
+    });
+    if let Some(user) = user {
+        request.extensions_mut().insert(user);
+    }
+    views::VIEWER.scope(viewer, next.run(request)).await
+}
+
+fn forbidden() -> Response {
+    page_with_status(
+        StatusCode::FORBIDDEN,
+        views::message_page(
+            "Not allowed",
+            "Your role does not allow this. Ask an admin if you need access.",
+        ),
+    )
+}
+
+fn authorize(
+    parts: &Parts,
+    need: Role,
+    enforce_password_change: bool,
+) -> Result<CurrentUser, Response> {
+    let Some(user) = parts.extensions.get::<CurrentUser>().cloned() else {
+        return Err(redirect("/login"));
+    };
+    if enforce_password_change && user.must_change_password {
+        return Err(redirect("/account"));
+    }
+    if user.role < need {
+        return Err(forbidden());
+    }
+    Ok(user)
+}
+
+macro_rules! role_extractor {
+    ($(#[$doc:meta])* $name:ident, $role:expr, $enforce:expr) => {
+        $(#[$doc])*
+        #[allow(dead_code)]
+        pub struct $name(pub CurrentUser);
+
+        impl FromRequestParts<AppState> for $name {
+            type Rejection = Response;
+
+            async fn from_request_parts(parts: &mut Parts, _: &AppState) -> Result<Self, Response> {
+                authorize(parts, $role, $enforce).map(Self)
+            }
+        }
+    };
+}
+
+role_extractor!(
+    /// Any signed-in user, even one who still has to choose a new password.
+    Signed, Role::Viewer, false);
+role_extractor!(
+    /// Any signed-in user (read access).
+    Member, Role::Viewer, true);
+role_extractor!(
+    /// Operators and admins: manage peers and group membership.
+    Operator, Role::Operator, true);
+role_extractor!(
+    /// Admins only: groups, resources, settings and users.
+    Admin, Role::Admin, true);
+
+pub struct ClientIp(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map_or_else(|| "unknown".to_string(), |info| info.0.ip().to_string()),
+        ))
     }
 }
 
@@ -240,6 +348,7 @@ pub fn admin_router(state: AppState, with_invites: bool) -> Router {
         .route("/peers/{id}/rotate", post(rotate_key))
         .route("/peers/{id}/key", post(set_key))
         .route("/peers/{id}/groups", post(set_peer_groups))
+        .route("/peers/{id}/details", post(update_details))
         .route("/groups", get(groups_list).post(create_group))
         .route("/groups/{id}", get(group_detail).post(save_group))
         .route("/groups/{id}/delete", post(delete_group))
@@ -247,6 +356,17 @@ pub fn admin_router(state: AppState, with_invites: bool) -> Router {
         .route("/resources/{id}", get(resource_edit).post(save_resource))
         .route("/resources/{id}/delete", post(delete_resource))
         .route("/settings", get(settings_form).post(save_settings))
+        .route("/account", get(account))
+        .route("/account/password", post(change_password))
+        .route("/account/sessions/revoke", post(revoke_other_sessions))
+        .route("/users", get(users_list).post(create_user))
+        .route("/users/{id}", get(user_detail))
+        .route("/users/{id}/role", post(change_role))
+        .route("/users/{id}/disable", post(disable_user))
+        .route("/users/{id}/enable", post(enable_user))
+        .route("/users/{id}/reset-password", post(reset_password))
+        .route("/users/{id}/delete", post(delete_user))
+        .route("/audit", get(audit_log))
         .route("/healthz", get(|| async { "ok" }));
     let router = if with_invites {
         router.merge(invite_routes())
@@ -254,6 +374,7 @@ pub fn admin_router(state: AppState, with_invites: bool) -> Router {
         router
     };
     router
+        .layer(middleware::from_fn_with_state(state.clone(), identify))
         .layer(middleware::from_fn(reject_cross_origin_posts))
         .with_state(state)
 }
@@ -276,32 +397,89 @@ struct LoginForm {
 }
 
 async fn login_form(State(state): State<AppState>) -> HandlerResult {
-    let no_admin = store::admin_count(&state.pool).await? == 0;
-    Ok(page(views::login_page(None, no_admin)))
+    let no_users = users::count_users(&state.pool).await? == 0;
+    Ok(page(views::login_page(None, no_users)))
 }
 
-async fn login(State(state): State<AppState>, Form(form): Form<LoginForm>) -> HandlerResult {
-    let stored = store::admin_password_hash(&state.pool, &form.username).await?;
+async fn login(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Form(form): Form<LoginForm>,
+) -> HandlerResult {
+    static DUMMY_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    let username = user::normalize_username(&form.username);
+    let user_key = format!("user:{username}");
+    let ip_key = format!("ip:{ip}");
+    if let Err(wait) = state.login_guard.check(&[&user_key, &ip_key]) {
+        let minutes = wait.as_secs().div_ceil(60).max(1);
+        return Ok(page_with_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            views::login_page(
+                Some(&format!(
+                    "Too many failed attempts. Try again in {minutes} minute(s)."
+                )),
+                false,
+            ),
+        ));
+    }
+
+    let found = users::find_auth(&state.pool, &username).await?;
+    // Always verify against some hash so unknown usernames cost the same as wrong passwords.
+    let hash = found.as_ref().map_or_else(
+        || {
+            DUMMY_HASH
+                .get_or_init(|| {
+                    auth::hash_password("timing-equalizer-password").unwrap_or_default()
+                })
+                .clone()
+        },
+        |f| f.password_hash.clone(),
+    );
     let password = form.password;
-    let valid = match stored {
-        Some(hash) => {
-            tokio::task::spawn_blocking(move || auth::verify_password(&password, &hash)).await?
-        }
-        None => false,
-    };
-    if !valid {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    let password_ok =
+        tokio::task::spawn_blocking(move || auth::verify_password(&password, &hash)).await?;
+    let account = found
+        .filter(|f| password_ok && !f.user.disabled)
+        .map(|f| f.user);
+
+    let Some(account) = account else {
+        state.login_guard.failure(&[&user_key, &ip_key]);
+        users::record_audit(
+            &state.pool,
+            &username,
+            "login.failed",
+            &username,
+            &format!("from {ip}"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         return Ok(page_with_status(
             StatusCode::UNAUTHORIZED,
             views::login_page(Some("Wrong username or password."), false),
         ));
-    }
-    let token = state.sessions.create();
+    };
+
+    state.login_guard.success(&user_key);
+    users::touch_login(&state.pool, account.id).await?;
+    users::record_audit(
+        &state.pool,
+        &account.username,
+        "login",
+        &account.username,
+        &format!("from {ip}"),
+    )
+    .await;
+    let token = state.sessions.create(account.id);
     let cookie = format!(
         "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         SESSION_TTL.as_secs()
     );
-    let mut response = redirect("/");
+    let mut response = redirect(if account.must_change_password {
+        "/account"
+    } else {
+        "/"
+    });
     response
         .headers_mut()
         .insert(SET_COOKIE, HeaderValue::from_str(&cookie)?);
@@ -320,7 +498,7 @@ async fn logout(State(state): State<AppState>, headers: axum::http::HeaderMap) -
     Ok(response)
 }
 
-async fn index(State(state): State<AppState>, _: Admin) -> HandlerResult {
+async fn index(State(state): State<AppState>, _: Member) -> HandlerResult {
     let peers = store::list_peers(&state.pool).await?;
     let stats = state.live_stats().await;
     let mut groups = access_store::group_names_by_peer(&state.pool).await?;
@@ -355,6 +533,10 @@ pub struct NewPeerForm {
     pub public_key: String,
     #[serde(default)]
     pub group: Vec<i64>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub expires: String,
 }
 
 async fn all_groups(state: &AppState) -> Result<Vec<Group>, AppError> {
@@ -377,7 +559,32 @@ fn known_ids(wanted: &[i64], existing: impl Iterator<Item = i64>) -> Vec<i64> {
     ids
 }
 
-async fn new_peer_form(State(state): State<AppState>, _: Admin) -> HandlerResult {
+const MAX_NOTES: usize = 200;
+
+/// An expiry date means the end of that day, UTC.
+fn parse_expiry(text: &str) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .ok()
+        .and_then(|date| date.and_hms_opt(23, 59, 59))
+        .map(|time| Some(time.and_utc()))
+        .ok_or_else(|| "Access end must be a date like 2026-12-31.".to_string())
+}
+
+fn check_details(
+    notes: &str,
+    expires: &str,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    if notes.chars().count() > MAX_NOTES {
+        return Err(format!("Notes can be at most {MAX_NOTES} characters."));
+    }
+    parse_expiry(expires)
+}
+
+async fn new_peer_form(State(state): State<AppState>, _: Operator) -> HandlerResult {
     let groups = all_groups(&state).await?;
     Ok(page(views::new_peer_page(
         None,
@@ -402,7 +609,7 @@ fn form_error(form: &NewPeerForm, message: &str, groups: &[Group]) -> Response {
 
 async fn create_peer(
     State(state): State<AppState>,
-    _: Admin,
+    Operator(user): Operator,
     axum_extra::extract::Form(mut form): axum_extra::extract::Form<NewPeerForm>,
 ) -> HandlerResult {
     let groups = all_groups(&state).await?;
@@ -428,6 +635,10 @@ async fn create_peer(
     let allowed_ips = match preset.allowed_ips(state.subnet, &form.custom) {
         Ok(ips) => ips,
         Err(e) => return Ok(form_error(&form, &format!("Custom networks: {e}"), &groups)),
+    };
+    let expiry = match check_details(form.notes.trim(), &form.expires) {
+        Ok(expiry) => expiry,
+        Err(message) => return Ok(form_error(&form, &message, &groups)),
     };
     let Ok(key_mode) = form.mode.parse::<KeyMode>() else {
         return Ok(form_error(&form, "Choose a key mode.", &groups));
@@ -466,7 +677,19 @@ async fn create_peer(
     };
     let group_ids = known_ids(&form.group, groups.iter().map(|g| g.id));
     access_store::set_peer_groups(&state.pool, peer.id, &group_ids).await?;
+    if !form.notes.trim().is_empty() || expiry.is_some() {
+        store::update_peer_details(&state.pool, peer.id, &peer.name, form.notes.trim(), expiry)
+            .await?;
+    }
     state.reconcile().await?;
+    state
+        .audit(
+            &user,
+            "peer.create",
+            &peer.name,
+            &format!("{key_mode} key, {} group(s)", group_ids.len()),
+        )
+        .await;
 
     if let (Some(keypair), Some((settings, server_key))) = (keypair, context) {
         return Ok(secret_config_response(
@@ -546,7 +769,7 @@ async fn peer_access(state: &AppState, peer: &Peer) -> Result<PeerAccess, AppErr
 
 async fn peer_detail(
     State(state): State<AppState>,
-    _: Admin,
+    _: Member,
     Path(id): Path<i64>,
 ) -> HandlerResult {
     let Some(peer) = load_peer(&state, id).await? else {
@@ -566,7 +789,7 @@ async fn peer_detail(
 
 async fn download_config(
     State(state): State<AppState>,
-    _: Admin,
+    _: Member,
     Path(id): Path<i64>,
 ) -> HandlerResult {
     let Some(peer) = load_peer(&state, id).await? else {
@@ -586,38 +809,66 @@ async fn download_config(
         .into_response())
 }
 
-async fn enable_peer(state: State<AppState>, admin: Admin, id: Path<i64>) -> HandlerResult {
-    set_enabled(state, admin, id, true).await
+async fn enable_peer(state: State<AppState>, op: Operator, id: Path<i64>) -> HandlerResult {
+    set_enabled(state, op, id, true).await
 }
 
-async fn disable_peer(state: State<AppState>, admin: Admin, id: Path<i64>) -> HandlerResult {
-    set_enabled(state, admin, id, false).await
+async fn disable_peer(state: State<AppState>, op: Operator, id: Path<i64>) -> HandlerResult {
+    set_enabled(state, op, id, false).await
+}
+
+async fn peer_name(state: &AppState, id: i64) -> String {
+    store::get_peer(&state.pool, id)
+        .await
+        .ok()
+        .flatten()
+        .map_or_else(|| format!("#{id}"), |p| p.name)
 }
 
 async fn set_enabled(
     State(state): State<AppState>,
-    _: Admin,
+    Operator(user): Operator,
     Path(id): Path<i64>,
     enabled: bool,
 ) -> HandlerResult {
+    let name = peer_name(&state, id).await;
     store::set_enabled(&state.pool, id, enabled).await?;
     state.reconcile().await?;
+    state
+        .audit(
+            &user,
+            if enabled {
+                "peer.enable"
+            } else {
+                "peer.disable"
+            },
+            &name,
+            "",
+        )
+        .await;
     Ok(redirect(&format!("/peers/{id}")))
 }
 
 async fn delete_peer(
     State(state): State<AppState>,
-    _: Admin,
+    Operator(user): Operator,
     Path(id): Path<i64>,
 ) -> HandlerResult {
+    let name = peer_name(&state, id).await;
     store::delete_peer(&state.pool, id).await?;
     state.reconcile().await?;
+    state.audit(&user, "peer.delete", &name, "").await;
     Ok(redirect("/"))
 }
 
-async fn new_invite(State(state): State<AppState>, _: Admin, Path(id): Path<i64>) -> HandlerResult {
+async fn new_invite(
+    State(state): State<AppState>,
+    Operator(user): Operator,
+    Path(id): Path<i64>,
+) -> HandlerResult {
     match load_peer(&state, id).await? {
         Some(peer) if peer.key_mode == KeyMode::Client && peer.public_key.is_none() => {
+            state.audit(&user, "peer.invite", &peer.name, "").await;
             invite_response(&state, &peer).await
         }
         Some(_) => Ok(redirect(&format!("/peers/{id}"))),
@@ -625,7 +876,11 @@ async fn new_invite(State(state): State<AppState>, _: Admin, Path(id): Path<i64>
     }
 }
 
-async fn rotate_key(State(state): State<AppState>, _: Admin, Path(id): Path<i64>) -> HandlerResult {
+async fn rotate_key(
+    State(state): State<AppState>,
+    Operator(user): Operator,
+    Path(id): Path<i64>,
+) -> HandlerResult {
     let Some(peer) = load_peer(&state, id).await? else {
         return Ok(not_found());
     };
@@ -637,6 +892,9 @@ async fn rotate_key(State(state): State<AppState>, _: Admin, Path(id): Path<i64>
             let keypair = generate_keypair();
             store::set_public_key(&state.pool, id, Some(&keypair.public)).await?;
             state.reconcile().await?;
+            state
+                .audit(&user, "peer.rotate", &peer.name, "server-generated")
+                .await;
             Ok(secret_config_response(
                 "New key generated",
                 &peer,
@@ -648,6 +906,14 @@ async fn rotate_key(State(state): State<AppState>, _: Admin, Path(id): Path<i64>
         KeyMode::Client => {
             store::set_public_key(&state.pool, id, None).await?;
             state.reconcile().await?;
+            state
+                .audit(
+                    &user,
+                    "peer.rotate",
+                    &peer.name,
+                    "client key cleared, new invite",
+                )
+                .await;
             invite_response(&state, &peer).await
         }
     }
@@ -676,7 +942,7 @@ struct KeyForm {
 
 async fn set_key(
     State(state): State<AppState>,
-    _: Admin,
+    Operator(user): Operator,
     Path(id): Path<i64>,
     Form(form): Form<KeyForm>,
 ) -> HandlerResult {
@@ -697,6 +963,7 @@ async fn set_key(
     }
     store::clear_invite(&state.pool, id).await?;
     state.reconcile().await?;
+    state.audit(&user, "peer.set_key", &peer.name, "").await;
     Ok(redirect(&format!("/peers/{id}")))
 }
 
@@ -767,7 +1034,7 @@ fn validate_settings(form: &SettingsForm) -> Result<(), String> {
 
 async fn save_settings(
     State(state): State<AppState>,
-    _: Admin,
+    Admin(user): Admin,
     Form(form): Form<SettingsForm>,
 ) -> HandlerResult {
     let nat = if form.nat.is_some() { "1" } else { "0" };
@@ -806,6 +1073,7 @@ async fn save_settings(
     .await?;
     store::save_setting(&state.pool, "nat", Some(nat)).await?;
     state.reconcile().await?;
+    state.audit(&user, "settings.update", "", "").await;
 
     let values = store::load_settings(&state.pool).await?;
     settings_response(&state, &values, StatusCode::OK, None, true).await
@@ -819,16 +1087,25 @@ struct GroupsForm {
 
 async fn set_peer_groups(
     State(state): State<AppState>,
-    _: Admin,
+    Operator(user): Operator,
     Path(id): Path<i64>,
     axum_extra::extract::Form(form): axum_extra::extract::Form<GroupsForm>,
 ) -> HandlerResult {
-    if load_peer(&state, id).await?.is_none() {
+    let Some(peer) = load_peer(&state, id).await? else {
         return Ok(not_found());
-    }
-    let ids = known_ids(&form.group, all_groups(&state).await?.iter().map(|g| g.id));
+    };
+    let groups = all_groups(&state).await?;
+    let ids = known_ids(&form.group, groups.iter().map(|g| g.id));
     access_store::set_peer_groups(&state.pool, id, &ids).await?;
     state.reconcile().await?;
+    let names: Vec<&str> = groups
+        .iter()
+        .filter(|g| ids.contains(&g.id))
+        .map(|g| g.name.as_str())
+        .collect();
+    state
+        .audit(&user, "peer.groups", &peer.name, &names.join(", "))
+        .await;
     Ok(redirect(&format!("/peers/{id}")))
 }
 
@@ -877,13 +1154,13 @@ async fn resources_response(
     ))
 }
 
-async fn resources_list(State(state): State<AppState>, _: Admin) -> HandlerResult {
+async fn resources_list(State(state): State<AppState>, _: Member) -> HandlerResult {
     resources_response(&state, StatusCode::OK, None, &ResourceData::default()).await
 }
 
 async fn create_resource(
     State(state): State<AppState>,
-    _: Admin,
+    Admin(user): Admin,
     Form(data): Form<ResourceData>,
 ) -> HandlerResult {
     let new = match NewResource::parse(&data.name, &data.destination, &data.protocol, &data.ports) {
@@ -894,7 +1171,17 @@ async fn create_resource(
         }
     };
     match access_store::create_resource(&state.pool, &new).await {
-        Ok(_) => Ok(redirect("/resources")),
+        Ok(_) => {
+            state
+                .audit(
+                    &user,
+                    "resource.create",
+                    &new.name,
+                    &new.destination.to_string(),
+                )
+                .await;
+            Ok(redirect("/resources"))
+        }
         Err(AccessError::NameTaken) => {
             resources_response(
                 &state,
@@ -927,7 +1214,7 @@ async fn resource_edit(
 
 async fn save_resource(
     State(state): State<AppState>,
-    _: Admin,
+    Admin(user): Admin,
     Path(id): Path<i64>,
     Form(data): Form<ResourceData>,
 ) -> HandlerResult {
@@ -949,16 +1236,28 @@ async fn save_resource(
         Err(e) => return Err(e.into()),
     }
     state.reconcile().await?;
+    state
+        .audit(
+            &user,
+            "resource.update",
+            &new.name,
+            &new.destination.to_string(),
+        )
+        .await;
     Ok(redirect("/resources"))
 }
 
 async fn delete_resource(
     State(state): State<AppState>,
-    _: Admin,
+    Admin(user): Admin,
     Path(id): Path<i64>,
 ) -> HandlerResult {
+    let name = access_store::get_resource(&state.pool, id)
+        .await?
+        .map_or_else(|| format!("#{id}"), |r| r.name);
     access_store::delete_resource(&state.pool, id).await?;
     state.reconcile().await?;
+    state.audit(&user, "resource.delete", &name, "").await;
     Ok(redirect("/resources"))
 }
 
@@ -974,7 +1273,7 @@ async fn groups_response(
     ))
 }
 
-async fn groups_list(State(state): State<AppState>, _: Admin) -> HandlerResult {
+async fn groups_list(State(state): State<AppState>, _: Member) -> HandlerResult {
     groups_response(&state, StatusCode::OK, None).await
 }
 
@@ -987,7 +1286,7 @@ struct NewGroupForm {
 
 async fn create_group(
     State(state): State<AppState>,
-    _: Admin,
+    Admin(user): Admin,
     Form(form): Form<NewGroupForm>,
 ) -> HandlerResult {
     let name = form.name.trim();
@@ -996,7 +1295,10 @@ async fn create_group(
         return groups_response(&state, StatusCode::BAD_REQUEST, Some(&message)).await;
     }
     match access_store::create_group(&state.pool, name, form.description.trim()).await {
-        Ok(id) => Ok(redirect(&format!("/groups/{id}"))),
+        Ok(id) => {
+            state.audit(&user, "group.create", name, "").await;
+            Ok(redirect(&format!("/groups/{id}")))
+        }
         Err(AccessError::NameTaken) => {
             groups_response(
                 &state,
@@ -1035,7 +1337,7 @@ async fn group_response(
 
 async fn group_detail(
     State(state): State<AppState>,
-    _: Admin,
+    _: Member,
     Path(id): Path<i64>,
 ) -> HandlerResult {
     let Some(group) = access_store::get_group(&state.pool, id).await? else {
@@ -1057,56 +1359,67 @@ struct GroupForm {
 
 async fn save_group(
     State(state): State<AppState>,
-    _: Admin,
+    Operator(user): Operator,
     Path(id): Path<i64>,
     axum_extra::extract::Form(form): axum_extra::extract::Form<GroupForm>,
 ) -> HandlerResult {
     let Some(mut group) = access_store::get_group(&state.pool, id).await? else {
         return Ok(not_found());
     };
-    let name = form.name.trim();
-    if !access::valid_name(name) {
-        let message = format!("Name must be {}.", access::NAME_RULE);
-        return group_response(
-            &state,
-            &group,
-            StatusCode::BAD_REQUEST,
-            Some(&message),
-            None,
-        )
-        .await;
-    }
-    match access_store::update_group(&state.pool, id, name, form.description.trim()).await {
-        Ok(()) => {}
-        Err(AccessError::NameTaken) => {
-            return group_response(
-                &state,
-                &group,
-                StatusCode::BAD_REQUEST,
-                Some("A group with that name already exists."),
-                None,
-            )
-            .await;
-        }
-        Err(e) => return Err(e.into()),
-    }
-    let resource_ids = known_ids(
-        &form.resource,
-        access_store::list_resources(&state.pool)
-            .await?
-            .iter()
-            .map(|r| r.id),
-    );
     let member_ids = known_ids(
         &form.member,
         store::list_peers(&state.pool).await?.iter().map(|p| p.id),
     );
-    access_store::set_group_resources(&state.pool, id, &resource_ids).await?;
+
+    // Operators change who is in a group; only admins change what the group is or may reach.
+    if user.role.is_admin() {
+        let name = form.name.trim();
+        if !access::valid_name(name) {
+            let message = format!("Name must be {}.", access::NAME_RULE);
+            return group_response(
+                &state,
+                &group,
+                StatusCode::BAD_REQUEST,
+                Some(&message),
+                None,
+            )
+            .await;
+        }
+        match access_store::update_group(&state.pool, id, name, form.description.trim()).await {
+            Ok(()) => {}
+            Err(AccessError::NameTaken) => {
+                return group_response(
+                    &state,
+                    &group,
+                    StatusCode::BAD_REQUEST,
+                    Some("A group with that name already exists."),
+                    None,
+                )
+                .await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let resource_ids = known_ids(
+            &form.resource,
+            access_store::list_resources(&state.pool)
+                .await?
+                .iter()
+                .map(|r| r.id),
+        );
+        access_store::set_group_resources(&state.pool, id, &resource_ids).await?;
+        group.name = name.to_string();
+        group.description = form.description.trim().to_string();
+    }
     access_store::set_group_members(&state.pool, id, &member_ids).await?;
     state.reconcile().await?;
-
-    group.name = name.to_string();
-    group.description = form.description.trim().to_string();
+    state
+        .audit(
+            &user,
+            "group.update",
+            &group.name,
+            &format!("{} member(s)", member_ids.len()),
+        )
+        .await;
     group_response(
         &state,
         &group,
@@ -1119,12 +1432,457 @@ async fn save_group(
 
 async fn delete_group(
     State(state): State<AppState>,
-    _: Admin,
+    Admin(user): Admin,
     Path(id): Path<i64>,
 ) -> HandlerResult {
+    let name = access_store::get_group(&state.pool, id)
+        .await?
+        .map_or_else(|| format!("#{id}"), |g| g.name);
     access_store::delete_group(&state.pool, id).await?;
     state.reconcile().await?;
+    state.audit(&user, "group.delete", &name, "").await;
     Ok(redirect("/groups"))
+}
+
+#[derive(Deserialize)]
+struct DetailsForm {
+    name: String,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    expires: String,
+}
+
+async fn update_details(
+    State(state): State<AppState>,
+    Operator(user): Operator,
+    Path(id): Path<i64>,
+    Form(form): Form<DetailsForm>,
+) -> HandlerResult {
+    let Some(peer) = load_peer(&state, id).await? else {
+        return Ok(not_found());
+    };
+    let name = form.name.trim();
+    if !valid_peer_name(name) {
+        return peer_error(
+            &state,
+            peer,
+            "Name must be 1–32 characters: letters, digits, '-', '_' or '.'.".into(),
+        )
+        .await;
+    }
+    let expiry = match check_details(form.notes.trim(), &form.expires) {
+        Ok(expiry) => expiry,
+        Err(message) => return peer_error(&state, peer, message).await,
+    };
+    match store::update_peer_details(&state.pool, id, name, form.notes.trim(), expiry).await {
+        Ok(()) => {}
+        Err(StoreError::NameTaken) => {
+            return peer_error(&state, peer, "A peer with this name already exists.".into()).await;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    state.reconcile().await?;
+    let detail = match expiry {
+        Some(expiry) => format!("access ends {}", expiry.format("%Y-%m-%d")),
+        None => "no expiry".to_string(),
+    };
+    let target = if name == peer.name {
+        name.to_string()
+    } else {
+        format!("{} -> {name}", peer.name)
+    };
+    state.audit(&user, "peer.update", &target, &detail).await;
+    Ok(redirect(&format!("/peers/{id}")))
+}
+
+async fn account_response(
+    state: &AppState,
+    user: &CurrentUser,
+    status: StatusCode,
+    error: Option<&str>,
+    notice: Option<&str>,
+) -> HandlerResult {
+    let Some(full) = users::get_user(&state.pool, user.id).await? else {
+        return Ok(redirect("/login"));
+    };
+    Ok(page_with_status(
+        status,
+        views::account_page(&full, error, notice),
+    ))
+}
+
+async fn account(State(state): State<AppState>, Signed(user): Signed) -> HandlerResult {
+    account_response(&state, &user, StatusCode::OK, None, None).await
+}
+
+#[derive(Deserialize)]
+struct PasswordForm {
+    current_password: String,
+    new_password: String,
+    confirm_password: String,
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    Signed(user): Signed,
+    Form(form): Form<PasswordForm>,
+) -> HandlerResult {
+    let guard_key = format!("pw:{}", user.id);
+    if state.login_guard.check(&[&guard_key]).is_err() {
+        return account_response(
+            &state,
+            &user,
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("Too many failed attempts. Try again in a few minutes."),
+            None,
+        )
+        .await;
+    }
+    let Some(account) = users::find_auth(&state.pool, &user.username).await? else {
+        return Ok(redirect("/login"));
+    };
+    let current = form.current_password.clone();
+    let hash = account.password_hash.clone();
+    if !tokio::task::spawn_blocking(move || auth::verify_password(&current, &hash)).await? {
+        state.login_guard.failure(&[&guard_key]);
+        return account_response(
+            &state,
+            &user,
+            StatusCode::BAD_REQUEST,
+            Some("The current password is wrong."),
+            None,
+        )
+        .await;
+    }
+    if form.new_password != form.confirm_password {
+        return account_response(
+            &state,
+            &user,
+            StatusCode::BAD_REQUEST,
+            Some("The new passwords do not match."),
+            None,
+        )
+        .await;
+    }
+    if form.new_password == form.current_password {
+        return account_response(
+            &state,
+            &user,
+            StatusCode::BAD_REQUEST,
+            Some("The new password must be different from the current one."),
+            None,
+        )
+        .await;
+    }
+    if let Err(message) = user::validate_password(&form.new_password, &user.username) {
+        return account_response(&state, &user, StatusCode::BAD_REQUEST, Some(&message), None)
+            .await;
+    }
+    let new_password = form.new_password;
+    let new_hash =
+        tokio::task::spawn_blocking(move || auth::hash_password(&new_password)).await??;
+    users::set_password(&state.pool, user.id, &new_hash, false).await?;
+    state.login_guard.success(&guard_key);
+    state.sessions.revoke_user(user.id, Some(&user.token));
+    state
+        .audit(&user, "account.password", &user.username, "")
+        .await;
+    account_response(
+        &state,
+        &user,
+        StatusCode::OK,
+        None,
+        Some("Password changed. Other sessions were signed out."),
+    )
+    .await
+}
+
+async fn revoke_other_sessions(
+    State(state): State<AppState>,
+    Signed(user): Signed,
+) -> HandlerResult {
+    state.sessions.revoke_user(user.id, Some(&user.token));
+    state
+        .audit(&user, "account.sessions_revoked", &user.username, "")
+        .await;
+    account_response(
+        &state,
+        &user,
+        StatusCode::OK,
+        None,
+        Some("Signed out everywhere else."),
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct NewUserForm {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    password: String,
+}
+
+async fn users_response(
+    state: &AppState,
+    me: &CurrentUser,
+    status: StatusCode,
+    error: Option<&str>,
+    form: &NewUserForm,
+) -> HandlerResult {
+    let all = users::list_users(&state.pool).await?;
+    let view = views::UserForm {
+        username: &form.username,
+        role: &form.role,
+    };
+    Ok(page_with_status(
+        status,
+        views::users_page(&all, me.id, error, &view),
+    ))
+}
+
+async fn users_list(State(state): State<AppState>, Admin(me): Admin) -> HandlerResult {
+    users_response(&state, &me, StatusCode::OK, None, &NewUserForm::default()).await
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    Admin(me): Admin,
+    Form(mut form): Form<NewUserForm>,
+) -> HandlerResult {
+    form.username = user::normalize_username(&form.username);
+    let reject = |message: String| (StatusCode::BAD_REQUEST, message);
+    let checked = (|| {
+        user::validate_username(&form.username).map_err(reject)?;
+        let role = form.role.parse::<Role>().map_err(reject)?;
+        let password = if form.password.is_empty() {
+            user::generate_password()
+        } else {
+            user::validate_password(&form.password, &form.username).map_err(reject)?;
+            form.password.clone()
+        };
+        Ok::<_, (StatusCode, String)>((role, password))
+    })();
+    let (role, password) = match checked {
+        Ok(ok) => ok,
+        Err((status, message)) => {
+            return users_response(&state, &me, status, Some(&message), &form).await;
+        }
+    };
+    let to_hash = password.clone();
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&to_hash)).await??;
+    match users::create_user(&state.pool, &form.username, &hash, role, true).await {
+        Ok(_) => {}
+        Err(users::UserError::NameTaken) => {
+            return users_response(
+                &state,
+                &me,
+                StatusCode::BAD_REQUEST,
+                Some("That username is already taken."),
+                &form,
+            )
+            .await;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    state
+        .audit(&me, "user.create", &form.username, role.as_str())
+        .await;
+    Ok(page(views::credentials_page(
+        "User created",
+        &form.username,
+        &password,
+        "/users",
+    )))
+}
+
+async fn user_response(
+    state: &AppState,
+    me: &CurrentUser,
+    target: &User,
+    status: StatusCode,
+    error: Option<&str>,
+    notice: Option<&str>,
+) -> HandlerResult {
+    let last_admin = users::active_admin_count(&state.pool).await? <= 1;
+    Ok(page_with_status(
+        status,
+        views::user_page(target, me.id, last_admin, error, notice),
+    ))
+}
+
+async fn user_detail(
+    State(state): State<AppState>,
+    Admin(me): Admin,
+    Path(id): Path<i64>,
+) -> HandlerResult {
+    match users::get_user(&state.pool, id).await? {
+        Some(target) => user_response(&state, &me, &target, StatusCode::OK, None, None).await,
+        None => Ok(not_found()),
+    }
+}
+
+/// The signed-in admin and the last active admin can never be demoted, disabled or deleted.
+async fn is_protected(state: &AppState, me: &CurrentUser, target: &User) -> Result<bool, AppError> {
+    let last_admin = users::active_admin_count(&state.pool).await? <= 1;
+    Ok(target.id == me.id || (last_admin && target.role.is_admin() && !target.disabled))
+}
+
+const PROTECTED_MESSAGE: &str = "That would lock out the only active admin or your own account.";
+
+#[derive(Deserialize)]
+struct RoleForm {
+    role: String,
+}
+
+async fn change_role(
+    State(state): State<AppState>,
+    Admin(me): Admin,
+    Path(id): Path<i64>,
+    Form(form): Form<RoleForm>,
+) -> HandlerResult {
+    let Some(target) = users::get_user(&state.pool, id).await? else {
+        return Ok(not_found());
+    };
+    if is_protected(&state, &me, &target).await? {
+        return user_response(
+            &state,
+            &me,
+            &target,
+            StatusCode::BAD_REQUEST,
+            Some(PROTECTED_MESSAGE),
+            None,
+        )
+        .await;
+    }
+    let Ok(role) = form.role.parse::<Role>() else {
+        return user_response(
+            &state,
+            &me,
+            &target,
+            StatusCode::BAD_REQUEST,
+            Some("Unknown role."),
+            None,
+        )
+        .await;
+    };
+    users::set_role(&state.pool, id, role).await?;
+    state
+        .audit(
+            &me,
+            "user.role",
+            &target.username,
+            &format!("{} -> {}", target.role, role),
+        )
+        .await;
+    Ok(redirect(&format!("/users/{id}")))
+}
+
+async fn disable_user(
+    State(state): State<AppState>,
+    Admin(me): Admin,
+    Path(id): Path<i64>,
+) -> HandlerResult {
+    let Some(target) = users::get_user(&state.pool, id).await? else {
+        return Ok(not_found());
+    };
+    if is_protected(&state, &me, &target).await? {
+        return user_response(
+            &state,
+            &me,
+            &target,
+            StatusCode::BAD_REQUEST,
+            Some(PROTECTED_MESSAGE),
+            None,
+        )
+        .await;
+    }
+    users::set_disabled(&state.pool, id, true).await?;
+    state.sessions.revoke_user(id, None);
+    state.audit(&me, "user.disable", &target.username, "").await;
+    Ok(redirect(&format!("/users/{id}")))
+}
+
+async fn enable_user(
+    State(state): State<AppState>,
+    Admin(me): Admin,
+    Path(id): Path<i64>,
+) -> HandlerResult {
+    let Some(target) = users::get_user(&state.pool, id).await? else {
+        return Ok(not_found());
+    };
+    users::set_disabled(&state.pool, id, false).await?;
+    state.audit(&me, "user.enable", &target.username, "").await;
+    Ok(redirect(&format!("/users/{id}")))
+}
+
+async fn reset_password(
+    State(state): State<AppState>,
+    Admin(me): Admin,
+    Path(id): Path<i64>,
+) -> HandlerResult {
+    let Some(target) = users::get_user(&state.pool, id).await? else {
+        return Ok(not_found());
+    };
+    if target.id == me.id {
+        return user_response(
+            &state,
+            &me,
+            &target,
+            StatusCode::BAD_REQUEST,
+            Some("Change your own password under Account."),
+            None,
+        )
+        .await;
+    }
+    let password = user::generate_password();
+    let to_hash = password.clone();
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&to_hash)).await??;
+    users::set_password(&state.pool, id, &hash, true).await?;
+    state.sessions.revoke_user(id, None);
+    state
+        .audit(&me, "user.reset_password", &target.username, "")
+        .await;
+    Ok(page(views::credentials_page(
+        "Password reset",
+        &target.username,
+        &password,
+        &format!("/users/{id}"),
+    )))
+}
+
+async fn delete_user(
+    State(state): State<AppState>,
+    Admin(me): Admin,
+    Path(id): Path<i64>,
+) -> HandlerResult {
+    let Some(target) = users::get_user(&state.pool, id).await? else {
+        return Ok(not_found());
+    };
+    if is_protected(&state, &me, &target).await? {
+        return user_response(
+            &state,
+            &me,
+            &target,
+            StatusCode::BAD_REQUEST,
+            Some(PROTECTED_MESSAGE),
+            None,
+        )
+        .await;
+    }
+    users::delete_user(&state.pool, id).await?;
+    state.sessions.revoke_user(id, None);
+    state.audit(&me, "user.delete", &target.username, "").await;
+    Ok(redirect("/users"))
+}
+
+async fn audit_log(State(state): State<AppState>, _: Admin) -> HandlerResult {
+    Ok(page(views::audit_page(
+        &users::recent_audit(&state.pool, 200).await?,
+    )))
 }
 
 async fn invite_form(State(state): State<AppState>, Path(token): Path<String>) -> HandlerResult {
@@ -1202,6 +1960,8 @@ mod tests {
     use super::*;
     use crate::{db, wg::mock::MockWireGuard};
 
+    const TEST_PASSWORD: &str = "correct-horse-battery";
+
     struct Harness {
         _dir: tempfile::TempDir,
         state: AppState,
@@ -1214,10 +1974,12 @@ mod tests {
         async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let pool = db::connect(&dir.path().join("test.db")).await.unwrap();
-            store::create_admin(
+            users::create_user(
                 &pool,
                 "admin",
                 &auth::hash_password("correct horse battery").unwrap(),
+                Role::Admin,
+                false,
             )
             .await
             .unwrap();
@@ -1232,6 +1994,7 @@ mod tests {
                 subnet: "10.8.0.0/24".parse().unwrap(),
                 invite_base_url: "http://invite.test".into(),
                 sessions: Arc::default(),
+                login_guard: Arc::default(),
             };
             let mut harness = Self {
                 _dir: dir,
@@ -1350,6 +2113,76 @@ mod tests {
                 .unwrap();
             let (status, _, body) = self.send(request).await;
             (status, body)
+        }
+
+        async fn add_user(&self, username: &str, role: Role) -> i64 {
+            let hash = auth::hash_password(TEST_PASSWORD).unwrap();
+            users::create_user(&self.state.pool, username, &hash, role, false)
+                .await
+                .unwrap()
+        }
+
+        fn login_request(&self, ip: Option<&str>, username: &str, password: &str) -> Request<Body> {
+            let mut builder =
+                Request::post("/login").header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+            if let Some(ip) = ip {
+                let addr = SocketAddr::new(ip.parse().unwrap(), 4000);
+                builder = builder.extension(ConnectInfo::<SocketAddr>(addr));
+            }
+            builder
+                .body(Body::from(format!(
+                    "username={username}&password={password}"
+                )))
+                .unwrap()
+        }
+
+        async fn try_login(
+            &self,
+            ip: Option<&str>,
+            username: &str,
+            password: &str,
+        ) -> Result<String, (StatusCode, String)> {
+            let (status, headers, body) =
+                self.send(self.login_request(ip, username, password)).await;
+            match headers.get(SET_COOKIE) {
+                Some(cookie) if status == StatusCode::SEE_OTHER => Ok(cookie
+                    .to_str()
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .to_string()),
+                _ => Err((status, body)),
+            }
+        }
+
+        async fn login_as(&self, username: &str, password: &str) -> String {
+            self.try_login(None, username, password)
+                .await
+                .unwrap_or_else(|e| panic!("login failed: {e:?}"))
+        }
+
+        async fn as_user(&self, username: &str, role: Role) -> String {
+            self.add_user(username, role).await;
+            self.login_as(username, TEST_PASSWORD).await
+        }
+
+        async fn get_as(&self, cookie: &str, uri: &str) -> (StatusCode, String) {
+            let request = Request::get(uri)
+                .header(COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, body) = self.send(request).await;
+            (status, body)
+        }
+
+        async fn post_as(
+            &self,
+            cookie: &str,
+            uri: &str,
+            form: &str,
+        ) -> (StatusCode, axum::http::HeaderMap, String) {
+            self.send(self.post(uri, form, Some(cookie))).await
         }
 
         fn live_ips(&self) -> Vec<String> {
@@ -1734,5 +2567,675 @@ mod tests {
         assert!(!h.ruleset().contains("10.20.1.5"), "{}", h.ruleset());
         h.admin_post("/groups/1/delete", "").await;
         assert!(!h.ruleset().contains("set g1"));
+    }
+
+    #[tokio::test]
+    async fn viewers_can_look_but_never_change_anything() {
+        let h = Harness::new().await;
+        h.configure_endpoint().await;
+        h.add_resource("db", "10.20.1.5", "tcp", "5432").await;
+        h.add_group("team-a").await;
+        h.add_peer("alice", &[]).await;
+        let viewer = h.as_user("vera", Role::Viewer).await;
+
+        for uri in [
+            "/",
+            "/groups",
+            "/groups/1",
+            "/resources",
+            "/peers/1",
+            "/account",
+        ] {
+            assert_eq!(h.get_as(&viewer, uri).await.0, StatusCode::OK, "{uri}");
+        }
+        for uri in [
+            "/peers/new",
+            "/users",
+            "/audit",
+            "/settings",
+            "/resources/1",
+        ] {
+            assert_eq!(
+                h.get_as(&viewer, uri).await.0,
+                StatusCode::FORBIDDEN,
+                "{uri}"
+            );
+        }
+        let (_, page) = h.get_as(&viewer, "/peers/1").await;
+        assert!(
+            !page.contains("/peers/1/delete") && !page.contains("Save groups"),
+            "buttons are hidden"
+        );
+        for (uri, form) in [
+            ("/peers", "name=x&mode=client"),
+            ("/peers/1/delete", ""),
+            ("/peers/1/disable", ""),
+            ("/peers/1/groups", "group=1"),
+            ("/groups", "name=g&description="),
+            ("/groups/1", "name=team-a&member=1"),
+            ("/groups/1/delete", ""),
+            (
+                "/resources",
+                "name=r&destination=10.0.0.1&protocol=any&ports=",
+            ),
+            ("/resources/1/delete", ""),
+            ("/settings", "endpoint=a%3A1&keepalive=25"),
+            ("/users", "username=zed&role=admin"),
+        ] {
+            assert_eq!(
+                h.post_as(&viewer, uri, form).await.0,
+                StatusCode::FORBIDDEN,
+                "{uri}"
+            );
+        }
+        assert_eq!(h.live_ips().len(), 1, "only alice, who existed before");
+        assert_eq!(store::list_peers(&h.state.pool).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn operators_manage_peers_but_not_access_definitions_users_or_settings() {
+        let h = Harness::new().await;
+        h.configure_endpoint().await;
+        h.add_resource("db", "10.20.1.5", "tcp", "5432").await;
+        h.add_group("team-a").await;
+        h.admin_post("/groups/1", "name=team-a&description=&resource=1")
+            .await;
+        let op = h.as_user("olga", Role::Operator).await;
+
+        let form = format!(
+            "name=carol&mode=client&custom=&public_key={}&group=1",
+            Harness::new_key()
+        );
+        assert_eq!(
+            h.post_as(&op, "/peers", &form).await.0,
+            StatusCode::SEE_OTHER
+        );
+        assert!(
+            h.ruleset().contains("elements = { 10.8.0.2 }"),
+            "operators can put a peer in a group"
+        );
+        assert_eq!(
+            h.post_as(&op, "/peers/1/disable", "").await.0,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            h.post_as(&op, "/peers/1/enable", "").await.0,
+            StatusCode::SEE_OTHER
+        );
+
+        for (uri, form) in [
+            ("/groups", "name=g&description="),
+            ("/groups/1/delete", ""),
+            (
+                "/resources",
+                "name=r&destination=10.0.0.1&protocol=any&ports=",
+            ),
+            ("/resources/1/delete", ""),
+            ("/settings", "endpoint=a%3A1&keepalive=25"),
+            ("/users", "username=zed&role=admin"),
+        ] {
+            assert_eq!(
+                h.post_as(&op, uri, form).await.0,
+                StatusCode::FORBIDDEN,
+                "{uri}"
+            );
+        }
+        for uri in ["/users", "/audit", "/settings"] {
+            assert_eq!(h.get_as(&op, uri).await.0, StatusCode::FORBIDDEN, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operator_saving_a_group_only_changes_its_members() {
+        let h = Harness::new().await;
+        h.add_resource("db", "10.20.1.5", "tcp", "5432").await;
+        h.add_group("team-a").await;
+        h.admin_post("/groups/1", "name=team-a&description=original&resource=1")
+            .await;
+        h.add_peer("alice", &[]).await;
+        let op = h.as_user("olga", Role::Operator).await;
+
+        let (status, _, _) = h
+            .post_as(&op, "/groups/1", "name=hacked&description=x&member=1")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let group = access_store::get_group(&h.state.pool, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (group.name.as_str(), group.description.as_str()),
+            ("team-a", "original")
+        );
+        assert_eq!(
+            access_store::group_resource_ids(&h.state.pool, 1)
+                .await
+                .unwrap(),
+            [1],
+            "resources untouched"
+        );
+        assert_eq!(
+            access_store::group_member_ids(&h.state.pool, 1)
+                .await
+                .unwrap(),
+            [1]
+        );
+        assert!(
+            h.ruleset().contains("ip saddr @g1 ip daddr 10.20.1.5/32"),
+            "access survives the edit"
+        );
+    }
+
+    fn generated_password(body: &str) -> String {
+        body.split("<code>")
+            .nth(2)
+            .unwrap()
+            .split("</code>")
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn new_users_get_a_generated_password_and_must_choose_their_own() {
+        let h = Harness::new().await;
+        let (status, _, body) = h
+            .admin_post("/users", "username=Bob&role=operator&password=")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("shown only now"));
+        let temporary = generated_password(&body);
+
+        let cookie = h.login_as("bob", &temporary).await;
+        let (status, headers, _) = h.post_as(&cookie, "/peers/1/disable", "").await;
+        assert_eq!(
+            (status, headers.get("location").unwrap().to_str().unwrap()),
+            (StatusCode::SEE_OTHER, "/account")
+        );
+        for uri in ["/", "/groups", "/peers/new"] {
+            let request = Request::get(uri)
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap();
+            let (status, headers, _) = h.send(request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{uri}");
+            assert_eq!(headers.get("location").unwrap(), "/account");
+        }
+        assert_eq!(
+            h.get_as(&cookie, "/account").await.0,
+            StatusCode::OK,
+            "the account page stays reachable"
+        );
+
+        let wrong = h.post_as(&cookie, "/account/password", "current_password=nope&new_password=a-brand-new-pass&confirm_password=a-brand-new-pass").await;
+        assert_eq!(wrong.0, StatusCode::BAD_REQUEST);
+        let mismatch = format!(
+            "current_password={temporary}&new_password=a-brand-new-pass&confirm_password=different-pass-1"
+        );
+        assert_eq!(
+            h.post_as(&cookie, "/account/password", &mismatch).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let weak =
+            format!("current_password={temporary}&new_password=short&confirm_password=short");
+        assert_eq!(
+            h.post_as(&cookie, "/account/password", &weak).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let same = format!(
+            "current_password={temporary}&new_password={temporary}&confirm_password={temporary}"
+        );
+        assert_eq!(
+            h.post_as(&cookie, "/account/password", &same).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let good = format!(
+            "current_password={temporary}&new_password=a-brand-new-pass&confirm_password=a-brand-new-pass"
+        );
+        assert_eq!(
+            h.post_as(&cookie, "/account/password", &good).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            h.get_as(&cookie, "/").await.0,
+            StatusCode::OK,
+            "no longer forced to change"
+        );
+        assert!(
+            h.try_login(None, "bob", &temporary).await.is_err(),
+            "the temporary password is dead"
+        );
+        h.login_as("bob", "a-brand-new-pass").await;
+    }
+
+    #[tokio::test]
+    async fn user_creation_is_validated() {
+        let h = Harness::new().await;
+        for form in [
+            "username=ab&role=viewer&password=",
+            "username=Bad+Name&role=viewer&password=",
+            "username=okay&role=root&password=",
+            "username=okay&role=viewer&password=short",
+        ] {
+            assert_eq!(
+                h.admin_post("/users", form).await.0,
+                StatusCode::BAD_REQUEST,
+                "{form}"
+            );
+        }
+        assert_eq!(
+            h.admin_post("/users", "username=okay&role=viewer&password=")
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (status, _, body) = h
+            .admin_post("/users", "username=OKAY&role=admin&password=")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body.contains("already taken"),
+            "usernames are unique ignoring case"
+        );
+        assert_eq!(users::count_users(&h.state.pool).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn admins_cannot_lock_themselves_out() {
+        let h = Harness::new().await;
+        for uri in [
+            "/users/1/disable",
+            "/users/1/delete",
+            "/users/1/reset-password",
+        ] {
+            assert_eq!(
+                h.admin_post(uri, "").await.0,
+                StatusCode::BAD_REQUEST,
+                "{uri}"
+            );
+        }
+        assert_eq!(
+            h.admin_post("/users/1/role", "role=viewer").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let me = users::get_user(&h.state.pool, 1).await.unwrap().unwrap();
+        assert_eq!((me.role, me.disabled), (Role::Admin, false));
+        assert_eq!(h.get("/users").await.0, StatusCode::OK, "still signed in");
+    }
+
+    #[tokio::test]
+    async fn disabling_removing_or_resetting_a_user_ends_their_sessions_at_once() {
+        let h = Harness::new().await;
+        let bob_id = h.add_user("bob", Role::Operator).await;
+        let bob = h.login_as("bob", TEST_PASSWORD).await;
+        assert_eq!(h.get_as(&bob, "/").await.0, StatusCode::OK);
+
+        h.admin_post(&format!("/users/{bob_id}/disable"), "").await;
+        let request = Request::get("/")
+            .header(COOKIE, &bob)
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, _) = h.send(request).await;
+        assert_eq!(
+            (status, headers.get("location").unwrap().to_str().unwrap()),
+            (StatusCode::SEE_OTHER, "/login")
+        );
+        let (status, body) = h.try_login(None, "bob", TEST_PASSWORD).await.unwrap_err();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            body.contains("Wrong username or password"),
+            "a disabled account looks like a wrong password"
+        );
+
+        h.admin_post(&format!("/users/{bob_id}/enable"), "").await;
+        let bob = h.login_as("bob", TEST_PASSWORD).await;
+        let (status, _, body) = h
+            .admin_post(&format!("/users/{bob_id}/reset-password"), "")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let reset = generated_password(&body);
+        assert_eq!(
+            h.get_as(&bob, "/").await.0,
+            StatusCode::SEE_OTHER,
+            "reset signs the user out"
+        );
+        assert!(h.try_login(None, "bob", TEST_PASSWORD).await.is_err());
+        h.login_as("bob", &reset).await;
+
+        let bob = h.login_as("bob", &reset).await;
+        h.admin_post(&format!("/users/{bob_id}/delete"), "").await;
+        assert_eq!(h.get_as(&bob, "/account").await.0, StatusCode::SEE_OTHER);
+        assert_eq!(users::count_users(&h.state.pool).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn role_changes_apply_immediately_and_other_admins_can_manage_admins() {
+        let h = Harness::new().await;
+        let carol_id = h.add_user("carol", Role::Admin).await;
+        let carol = h.login_as("carol", TEST_PASSWORD).await;
+        assert_eq!(h.get_as(&carol, "/users").await.0, StatusCode::OK);
+
+        h.admin_post(&format!("/users/{carol_id}/role"), "role=viewer")
+            .await;
+        assert_eq!(
+            h.get_as(&carol, "/users").await.0,
+            StatusCode::FORBIDDEN,
+            "demotion takes effect without signing in again"
+        );
+        assert_eq!(h.get_as(&carol, "/").await.0, StatusCode::OK);
+        let (status, _, _) = h.post_as(&carol, "/users/1/disable", "").await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a demoted admin cannot lock the others out"
+        );
+        assert_eq!(
+            h.admin_post(&format!("/users/{carol_id}/role"), "role=nonsense")
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_wrong_passwords_lock_the_account_and_the_address() {
+        let h = Harness::new().await;
+        h.add_user("bob", Role::Operator).await;
+        for _ in 0..5 {
+            let (status, _) = h
+                .try_login(Some("203.0.113.7"), "bob", "wrong-password-1")
+                .await
+                .unwrap_err();
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, body) = h
+            .try_login(Some("203.0.113.7"), "bob", TEST_PASSWORD)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "even the right password is refused while locked"
+        );
+        assert!(body.contains("Too many failed attempts"));
+        let (status, _) = h
+            .try_login(Some("198.51.100.9"), "bob", TEST_PASSWORD)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the account stays locked from another address"
+        );
+        h.try_login(Some("198.51.100.9"), "admin", "correct horse battery")
+            .await
+            .expect("other accounts are unaffected from another address");
+        let (status, _) = h
+            .try_login(Some("203.0.113.7"), "admin", "correct horse battery")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the address is locked for everyone"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_users_and_wrong_passwords_are_indistinguishable() {
+        let h = Harness::new().await;
+        h.add_user("bob", Role::Viewer).await;
+        let wrong = h
+            .try_login(Some("192.0.2.1"), "bob", "not-the-password")
+            .await
+            .unwrap_err();
+        let unknown = h
+            .try_login(Some("192.0.2.2"), "nobody", "not-the-password")
+            .await
+            .unwrap_err();
+        assert_eq!(wrong.0, unknown.0);
+        assert_eq!(wrong.1, unknown.1);
+    }
+
+    #[tokio::test]
+    async fn changing_a_password_signs_out_other_sessions_only() {
+        let h = Harness::new().await;
+        let first = h.login_as("admin", "correct horse battery").await;
+        let second = h.login_as("admin", "correct horse battery").await;
+        let form = "current_password=correct+horse+battery&new_password=another-long-passphrase&confirm_password=another-long-passphrase";
+        let (status, _, _) = h.post_as(&first, "/account/password", form).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            h.get_as(&first, "/account").await.0,
+            StatusCode::OK,
+            "the session that changed it stays"
+        );
+        assert_eq!(
+            h.get_as(&second, "/account").await.0,
+            StatusCode::SEE_OTHER,
+            "other sessions are gone"
+        );
+
+        let third = h.login_as("admin", "another-long-passphrase").await;
+        let fourth = h.login_as("admin", "another-long-passphrase").await;
+        let (status, _, _) = h.post_as(&third, "/account/sessions/revoke", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h.get_as(&third, "/account").await.0, StatusCode::OK);
+        assert_eq!(h.get_as(&fourth, "/account").await.0, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn important_actions_are_audited_and_only_admins_can_read_the_log() {
+        let h = Harness::new().await;
+        h.configure_endpoint().await;
+        h.add_peer("alice", &[]).await;
+        h.admin_post("/peers/1/disable", "").await;
+        h.admin_post("/users", "username=bob&role=viewer&password=")
+            .await;
+        let _ = h
+            .try_login(Some("192.0.2.5"), "mallory", "guess-guess-guess")
+            .await;
+
+        let (status, log) = h.get("/audit").await;
+        assert_eq!(status, StatusCode::OK);
+        for expected in [
+            "peer.create",
+            "alice",
+            "peer.disable",
+            "user.create",
+            "bob",
+            "login.failed",
+            "mallory",
+            "settings.update",
+        ] {
+            assert!(
+                log.contains(expected),
+                "missing {expected} in the audit log"
+            );
+        }
+        let viewer = h.as_user("vera", Role::Viewer).await;
+        assert_eq!(h.get_as(&viewer, "/audit").await.0, StatusCode::FORBIDDEN);
+        assert!(
+            !log.contains("guess-guess-guess"),
+            "passwords are never logged"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_navigation_matches_the_role() {
+        let h = Harness::new().await;
+        let (_, admin_page) = h.get("/").await;
+        for link in ["/users", "/audit", "/settings", "/peers/new"] {
+            assert!(
+                admin_page.contains(&format!("href=\"{link}\"")),
+                "admin sees {link}"
+            );
+        }
+        let viewer = h.as_user("vera", Role::Viewer).await;
+        let (_, page) = h.get_as(&viewer, "/").await;
+        for link in ["/users", "/audit", "/settings", "/peers/new"] {
+            assert!(
+                !page.contains(&format!("href=\"{link}\"")),
+                "viewer must not see {link}"
+            );
+        }
+        assert!(page.contains("vera"), "the signed-in user is shown");
+    }
+
+    #[tokio::test]
+    async fn peer_details_can_be_edited_and_are_validated() {
+        let h = Harness::new().await;
+        h.add_peer("alice", &[]).await;
+        h.add_peer("bob", &[]).await;
+
+        let (status, _, _) = h
+            .admin_post(
+                "/peers/1/details",
+                "name=alice2&notes=Alice%27s+laptop&expires=",
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (_, page) = h.get("/peers/1").await;
+        assert!(
+            page.contains("alice2") && page.contains("Alice's laptop"),
+            "{page}"
+        );
+        let (_, list) = h.get("/").await;
+        assert!(
+            list.contains("data-search=\"alice2 10.8.0.2  alice's laptop\""),
+            "notes are searchable: {list}"
+        );
+        assert!(list.contains("peer-filter") && list.contains("2 peers"));
+
+        let too_long = "x".repeat(201);
+        for form in [
+            "name=bob&notes=&expires=".to_string(),
+            "name=bad+name%21&notes=&expires=".to_string(),
+            format!("name=alice2&notes={too_long}&expires="),
+            "name=alice2&notes=&expires=31%2F12%2F2026".to_string(),
+        ] {
+            assert_eq!(
+                h.admin_post("/peers/1/details", &form).await.0,
+                StatusCode::BAD_REQUEST,
+                "{form}"
+            );
+        }
+        let viewer = h.as_user("vera", Role::Viewer).await;
+        assert_eq!(
+            h.post_as(&viewer, "/peers/1/details", "name=x").await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            store::get_peer(&h.state.pool, 1)
+                .await
+                .unwrap()
+                .unwrap()
+                .name,
+            "alice2",
+            "failed edits changed nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_peers_lose_their_access_without_anyone_deleting_them() {
+        let h = Harness::new().await;
+        h.add_resource("db", "10.20.1.5", "tcp", "5432").await;
+        h.add_group("contractors").await;
+        h.admin_post("/groups/1", "name=contractors&description=&resource=1")
+            .await;
+        h.add_peer("temp", &[1]).await;
+        assert_eq!(h.live_ips(), ["10.8.0.2"]);
+        assert!(h.ruleset().contains("elements = { 10.8.0.2 }"));
+
+        h.admin_post(
+            "/peers/1/details",
+            "name=temp&notes=Contractor&expires=2000-01-01",
+        )
+        .await;
+        assert!(
+            h.live_ips().is_empty(),
+            "removed from the WireGuard interface"
+        );
+        assert!(!h.ruleset().contains("set g1"), "and from the firewall");
+        let (_, list) = h.get("/").await;
+        assert!(
+            list.contains("expired") && list.contains("data-status=\"disabled\""),
+            "{list}"
+        );
+
+        h.admin_post("/peers/1/details", "name=temp&notes=Contractor&expires=")
+            .await;
+        assert_eq!(
+            h.live_ips(),
+            ["10.8.0.2"],
+            "clearing the date restores access"
+        );
+
+        h.admin_post("/peers/1/details", "name=temp&notes=&expires=2999-12-31")
+            .await;
+        assert_eq!(
+            h.live_ips(),
+            ["10.8.0.2"],
+            "a future date keeps access for now"
+        );
+        let (_, page) = h.get("/peers/1").await;
+        assert!(page.contains("2999-12-31 23:59 UTC"));
+    }
+
+    #[tokio::test]
+    async fn notes_and_an_end_date_can_be_set_when_creating_a_peer() {
+        let h = Harness::new().await;
+        let form = format!(
+            "name=temp&mode=client&custom=&public_key={}&notes=Ana%27s+phone&expires=2999-01-31",
+            Harness::new_key()
+        );
+        assert_eq!(h.admin_post("/peers", &form).await.0, StatusCode::SEE_OTHER);
+        let peer = store::get_peer(&h.state.pool, 1).await.unwrap().unwrap();
+        assert_eq!(peer.notes, "Ana's phone");
+        assert_eq!(
+            peer.expires_at.unwrap().format("%Y-%m-%d").to_string(),
+            "2999-01-31"
+        );
+        let bad = format!(
+            "name=other&mode=client&custom=&public_key={}&expires=soon",
+            Harness::new_key()
+        );
+        assert_eq!(
+            h.admin_post("/peers", &bad).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn free_text_is_always_escaped() {
+        let h = Harness::new().await;
+        h.add_peer("alice", &[]).await;
+        h.add_group("team-a").await;
+        let attack =
+            "%22%3E%3Cscript%3Ealert(1)%3C%2Fscript%3E%3Cimg+src%3Dx+onerror%3Dalert(2)%3E";
+        h.admin_post(
+            "/peers/1/details",
+            &format!("name=alice&notes={attack}&expires="),
+        )
+        .await;
+        h.admin_post("/groups/1", &format!("name=team-a&description={attack}"))
+            .await;
+
+        for uri in ["/", "/peers/1", "/groups", "/groups/1"] {
+            let (_, page) = h.get(uri).await;
+            assert!(
+                !page.contains("<script>alert"),
+                "{uri} must not reflect a script tag"
+            );
+            assert!(
+                !page.contains("<img src=x"),
+                "{uri} must not reflect an img tag"
+            );
+            assert!(
+                page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+                "{uri} shows the text escaped"
+            );
+        }
     }
 }

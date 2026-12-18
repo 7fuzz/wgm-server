@@ -26,7 +26,7 @@ mod tests {
         let pool = connect(&dir.path().join("test.db")).await.unwrap();
         for query in [
             "SELECT COUNT(*) FROM peers",
-            "SELECT COUNT(*) FROM admins",
+            "SELECT COUNT(*) FROM users",
             "SELECT COUNT(*) FROM settings",
         ] {
             let count: i64 = sqlx::query_scalar(query).fetch_one(&pool).await.unwrap();

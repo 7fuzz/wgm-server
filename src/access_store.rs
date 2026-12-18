@@ -340,8 +340,10 @@ pub async fn firewall_model(
 ) -> Result<Model, sqlx::Error> {
     let member_rows = sqlx::query(
         "SELECT pg.group_id, p.ip FROM peer_groups pg JOIN peers p ON p.id = pg.peer_id \
-         WHERE p.enabled = 1 AND p.public_key IS NOT NULL ORDER BY pg.group_id",
+         WHERE p.enabled = 1 AND p.public_key IS NOT NULL \
+         AND (p.expires_at IS NULL OR p.expires_at > ?) ORDER BY pg.group_id",
     )
+    .bind(crate::store::timestamp(chrono::Utc::now()))
     .fetch_all(pool)
     .await?;
     let mut members: HashMap<i64, Vec<std::net::Ipv4Addr>> = HashMap::new();
