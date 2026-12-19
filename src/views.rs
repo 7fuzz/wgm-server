@@ -71,9 +71,9 @@ document.querySelectorAll('pre').forEach(function (pre) {
   });
   pre.parentNode.insertBefore(button, pre);
 });
-document.querySelectorAll('nav a[href]').forEach(function (a) {
+document.querySelectorAll('.sidebar nav a[href]').forEach(function (a) {
   var href = a.getAttribute('href'), path = location.pathname;
-  if (a.classList.contains('brand') ? path === '/' : path === href || path.indexOf(href + '/') === 0) a.classList.add('active');
+  if (href === '/' ? path === '/' : path === href || path.indexOf(href + '/') === 0) a.classList.add('active');
 });
 "#;
 
@@ -151,21 +151,28 @@ pub fn layout(title: &str, signed_in: bool, body: Html) -> Html {
                 title { (title) " · wg-manager" }
                 style { (Html::from_already_escaped_const(CSS)) }
             }
-            body {
+            body class=(if signed_in { "app" } else { "auth" }) {
                 @if signed_in {
-                    nav {
+                    aside class="sidebar" {
                         a class="brand" href="/" { "wg-manager" }
-                        a href="/groups" { "Groups" }
-                        a href="/resources" { "Resources" }
-                        @if can_operate() { a href="/peers/new" { "Add peer" } }
-                        @if is_admin() {
-                            a href="/users" { "Users" }
-                            a href="/audit" { "Audit" }
-                            a href="/settings" { "Settings" }
+                        nav {
+                            a href="/" { "Peers" }
+                            a href="/groups" { "Groups" }
+                            a href="/resources" { "Resources" }
+                            @if can_operate() { a href="/peers/new" { "Add peer" } }
+                            @if is_admin() {
+                                span class="nav-label" { "Admin" }
+                                a href="/users" { "Users" }
+                                a href="/audit" { "Audit" }
+                                a href="/settings" { "Settings" }
+                            }
                         }
-                        span class="spacer" {}
-                        @if let Some(me) = current_viewer() { a class="user" href="/account" { (me.username) " · " (me.role.as_str()) } }
-                        form method="post" action="/logout" { button { "Sign out" } }
+                        div class="sidebar-foot" {
+                            @if let Some(me) = current_viewer() {
+                                a class="user" href="/account" { span { (me.username) } small { (me.role.as_str()) } }
+                            }
+                            form method="post" action="/logout" { button { "Sign out" } }
+                        }
                     }
                 }
                 main { (body) }
