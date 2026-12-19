@@ -153,8 +153,16 @@ pub fn layout(title: &str, signed_in: bool, body: Html) -> Html {
             }
             body class=(if signed_in { "app" } else { "auth" }) {
                 @if signed_in {
-                    aside class="sidebar" {
+                    header class="topbar" {
                         a class="brand" href="/" { "wg-manager" }
+                        span class="crumb" { "/ " strong { (title) } }
+                        span class="spacer" {}
+                        @if let Some(me) = current_viewer() {
+                            a class="user" href="/account" { (me.username) " · " (me.role.as_str()) }
+                        }
+                        form method="post" action="/logout" { button { "Sign out" } }
+                    }
+                    aside class="sidebar" {
                         nav {
                             a href="/" { "Peers" }
                             a href="/groups" { "Groups" }
@@ -166,12 +174,6 @@ pub fn layout(title: &str, signed_in: bool, body: Html) -> Html {
                                 a href="/audit" { "Audit" }
                                 a href="/settings" { "Settings" }
                             }
-                        }
-                        div class="sidebar-foot" {
-                            @if let Some(me) = current_viewer() {
-                                a class="user" href="/account" { span { (me.username) } small { (me.role.as_str()) } }
-                            }
-                            form method="post" action="/logout" { button { "Sign out" } }
                         }
                     }
                 }
