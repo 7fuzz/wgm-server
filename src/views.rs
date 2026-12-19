@@ -15,47 +15,7 @@ use crate::{
     wg::PeerStats,
 };
 
-const CSS: &str = r#"
-:root { --bg:#fff; --fg:#1b1f24; --muted:#667085; --line:#e4e7ec; --accent:#2457d6; --bad:#b42318; --good:#067647; --card:#f8f9fb; }
-@media (prefers-color-scheme: dark) { :root { --bg:#14171c; --fg:#e8eaee; --muted:#98a2b3; --line:#2b313a; --accent:#7ba2ff; --bad:#f97066; --good:#47cd89; --card:#1b2027; } }
-* { box-sizing: border-box; }
-body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui,sans-serif; }
-main { max-width:960px; margin:0 auto; padding:16px; }
-nav { display:flex; gap:16px; align-items:center; padding:12px 16px; border-bottom:1px solid var(--line); }
-nav a { color:var(--fg); text-decoration:none; } nav .spacer { flex:1; }
-h1 { font-size:22px; margin:16px 0; } h2 { font-size:17px; margin:24px 0 8px; }
-a { color:var(--accent); }
-table { width:100%; border-collapse:collapse; } th,td { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
-th { color:var(--muted); font-weight:500; font-size:13px; }
-.table-wrap { overflow-x:auto; }
-.badge { padding:2px 8px; border-radius:99px; font-size:12px; border:1px solid var(--line); }
-.online { color:var(--good); } .offline,.pending,.disabled { color:var(--muted); }
-form.stack { display:grid; gap:12px; max-width:520px; } label { display:grid; gap:4px; font-weight:500; }
-input,select,textarea { font:inherit; padding:8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); width:100%; }
-textarea { font-family:ui-monospace,monospace; font-size:13px; }
-button,.button { font:inherit; padding:8px 14px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; text-decoration:none; display:inline-block; }
-button.primary { background:var(--accent); color:#fff; border-color:var(--accent); } button.danger { color:var(--bad); }
-.actions { display:flex; gap:8px; flex-wrap:wrap; margin:12px 0; } .actions form { margin:0; }
-.error { color:var(--bad); } .notice { background:var(--card); border:1px solid var(--line); padding:10px 12px; border-radius:6px; margin:12px 0; }
-pre { background:var(--card); border:1px solid var(--line); padding:12px; border-radius:6px; overflow-x:auto; font-size:13px; }
-code { font-family:ui-monospace,monospace; font-size:13px; word-break:break-all; }
-dl { display:grid; grid-template-columns:max-content 1fr; gap:6px 16px; } dt { color:var(--muted); } dd { margin:0; }
-.qr svg { width:240px; height:240px; background:#fff; padding:8px; border-radius:6px; }
-.hint { color:var(--muted); font-size:13px; }
-[hidden] { display:none !important; }
-.toolbar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:12px 0; }
-.toolbar input[type=search] { flex:1; min-width:200px; width:auto; }
-.toolbar select { width:auto; }
-.toolbar label.check { margin-left:auto; }
-.summary { color:var(--muted); margin:4px 0; }
-.summary .ok { color:var(--good); }
-button.copy { font-size:13px; padding:3px 10px; margin-bottom:4px; }
-td .note { display:block; color:var(--muted); font-size:13px; }
-fieldset.checks { border:1px solid var(--line); border-radius:6px; padding:10px 12px; display:grid; gap:6px; }
-fieldset.checks legend { font-weight:500; padding:0 6px; }
-label.check { display:flex; gap:8px; align-items:flex-start; font-weight:400; }
-label.check input { width:auto; margin-top:4px; }
-"#;
+const CSS: &str = include_str!("style.css");
 
 #[derive(Clone)]
 pub struct Viewer {
@@ -111,6 +71,10 @@ document.querySelectorAll('pre').forEach(function (pre) {
   });
   pre.parentNode.insertBefore(button, pre);
 });
+document.querySelectorAll('nav a[href]').forEach(function (a) {
+  var href = a.getAttribute('href'), path = location.pathname;
+  if (a.classList.contains('brand') ? path === '/' : path === href || path.indexOf(href + '/') === 0) a.classList.add('active');
+});
 "#;
 
 const PEERS_JS: &str = r#"
@@ -123,12 +87,21 @@ const PEERS_JS: &str = r#"
   if (!filter || !table) return;
   function apply() {
     var q = filter.value.trim().toLowerCase(), s = status.value, shown = 0;
+    document.querySelectorAll('#peer-summary .stat').forEach(function (tile) {
+      tile.classList.toggle('active', tile.dataset.filter === s);
+    });
     table.querySelectorAll('tbody tr').forEach(function (row) {
       var ok = (!s || row.dataset.status === s) && (!q || row.dataset.search.indexOf(q) !== -1);
       row.hidden = !ok; if (ok) shown++;
     });
     empty.hidden = shown !== 0;
   }
+  document.getElementById('peer-summary').addEventListener('click', function (e) {
+    var tile = e.target.closest('.stat');
+    if (!tile) return;
+    status.value = tile.dataset.filter === status.value ? '' : tile.dataset.filter;
+    apply();
+  });
   filter.addEventListener('input', apply);
   status.addEventListener('change', apply);
   try { live.checked = localStorage.getItem('wg-live') !== '0'; } catch (e) {}
@@ -181,7 +154,7 @@ pub fn layout(title: &str, signed_in: bool, body: Html) -> Html {
             body {
                 @if signed_in {
                     nav {
-                        a href="/" { strong { "wg-manager" } }
+                        a class="brand" href="/" { "wg-manager" }
                         a href="/groups" { "Groups" }
                         a href="/resources" { "Resources" }
                         @if can_operate() { a href="/peers/new" { "Add peer" } }
@@ -191,7 +164,7 @@ pub fn layout(title: &str, signed_in: bool, body: Html) -> Html {
                             a href="/settings" { "Settings" }
                         }
                         span class="spacer" {}
-                        @if let Some(me) = current_viewer() { a href="/account" { (me.username) " · " (me.role.as_str()) } }
+                        @if let Some(me) = current_viewer() { a class="user" href="/account" { (me.username) " · " (me.role.as_str()) } }
                         form method="post" action="/logout" { button { "Sign out" } }
                     }
                 }
@@ -285,6 +258,18 @@ fn traffic_text(stats: Option<&PeerStats>) -> String {
     )
 }
 
+fn traffic_cell(stats: Option<&PeerStats>) -> Html {
+    match stats {
+        None => html! { "—" },
+        Some(s) => html! {
+            div class="traffic" {
+                span class="rx" { "↓ " (format_bytes(s.rx_bytes)) }
+                span class="tx" { "↑ " (format_bytes(s.tx_bytes)) }
+            }
+        },
+    }
+}
+
 pub fn peers_page(rows: &[PeerRow], notice: Option<&str>) -> Html {
     let count = |class: &str| {
         rows.iter()
@@ -295,14 +280,23 @@ pub fn peers_page(rows: &[PeerRow], notice: Option<&str>) -> Html {
         "Peers",
         true,
         html! {
-            h1 { "Peers" }
+            div class="page-head" {
+                div {
+                    h1 { "Peers" }
+                    p class="hint" { "WireGuard clients and their live connection state." }
+                }
+                @if can_operate() { a class="button primary" href="/peers/new" { "Add peer" } }
+            }
             @if let Some(notice) = notice { p class="notice" { (notice) } }
             @if rows.is_empty() {
                 p { "No peers yet." @if can_operate() { " " a href="/peers/new" { "Add the first one." } } }
             } @else {
-                p id="peer-summary" class="summary" {
-                    (rows.len()) " peers · " span class="ok" { (count("online")) " online" } " · "
-                    (count("offline")) " offline · " (count("pending")) " pending · " (count("disabled")) " disabled"
+                div id="peer-summary" class="stats" {
+                    button type="button" class="stat" data-filter="" { span class="label" { "Total" } span class="value" { (rows.len()) } }
+                    button type="button" class="stat online" data-filter="online" { span class="label" { "Online" } span class="value" { (count("online")) } }
+                    button type="button" class="stat" data-filter="offline" { span class="label" { "Offline" } span class="value" { (count("offline")) } }
+                    button type="button" class="stat pending" data-filter="pending" { span class="label" { "Pending" } span class="value" { (count("pending")) } }
+                    button type="button" class="stat" data-filter="disabled" { span class="label" { "Disabled" } span class="value" { (count("disabled")) } }
                 }
                 div class="toolbar" {
                     input id="peer-filter" type="search" placeholder="Search name, IP, group or notes" autocomplete="off";
@@ -329,8 +323,8 @@ pub fn peers_page(rows: &[PeerRow], notice: Option<&str>) -> Html {
                                 td { code { (row.peer.ip) } }
                                 td { @if row.groups.is_empty() { span class="hint" { "none" } } @else { (row.groups.join(", ")) } }
                                 td { span class=(format!("badge {class}")) { (label) } }
-                                td { (handshake_text(row.stats.as_ref())) }
-                                td { (traffic_text(row.stats.as_ref())) }
+                                td class="num" { (handshake_text(row.stats.as_ref())) }
+                                td class="num" { (traffic_cell(row.stats.as_ref())) }
                             }
                         }
                     }

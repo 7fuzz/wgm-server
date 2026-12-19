@@ -3492,7 +3492,7 @@ mod tests {
             list.contains("data-search=\"alice2 10.8.0.2  alice's laptop\""),
             "notes are searchable: {list}"
         );
-        assert!(list.contains("peer-filter") && list.contains("2 peers"));
+        assert!(list.contains("peer-filter") && list.contains("peer-summary"));
 
         let too_long = "x".repeat(201);
         for form in [
